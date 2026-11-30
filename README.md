@@ -1,216 +1,186 @@
 # SmartSearch Agent
 
-把「人找网页」变成「AI 先把问题问清楚，再去找网页」的智能搜索。
-
-用户输入一句口语化的需求 → 大模型改写提示词、给出 3~5 个搜索方向并判断该走哪些数据源 → 用户勾选/编辑 → 多路并发召回 → RRF 融合 → 检索质量自评（不够就自动补检一轮）→ 大模型按匹配度重排 → 带引用的 AI 速览。
-
-全程以 SSE 事件流返回，前端有一条实时刷新的 **Agent 轨迹**，能看到每一步在做什么、花了多少毫秒。
+> 面向中文技术问题的检索增强搜索 Agent：先把问题问清楚，再决定搜什么，最后给出带引用的答案。
 
 ![SmartSearch 主界面](docs/screenshot-home.png)
 
-技术栈：FastAPI + Vue 3（CDN，零构建）+ SearXNG / 博查双路召回 + 任意 OpenAI 兼容大模型。检索、融合、重排、引用校验全部在本仓库内完成，不需要自建索引和向量库 —— 配好模型 Key 与一路搜索源即可跑通。
+用户输入一句口语化需求后，系统由大模型完成查询改写、问题分解与数据源路由，生成 3~5 个可选搜索方向；多路并发召回后经 RRF 融合、检索质量自评与有界补检、大模型重排，最终输出带 `[n]` 引用的速览。全流程以 SSE 事件流返回，前端实时展示 Agent 轨迹与每一步耗时。
+
+技术栈：FastAPI · Vue 3（CDN，零构建）· SearXNG · 博查 Web Search · 任意 OpenAI 兼容大模型。检索、融合、重排与引用校验均在仓库内完成，不依赖自建索引或向量库。
 
 ---
 
-## 效果
+## 1. 项目概述
 
-三个界面状态：
+### 1.1 问题与目标
 
-1. **输入**：一个输入框 + 最近搜索（见上图）；
-2. **选项**：AI 把一句话拆成 3~5 个搜索方向，每个方向带**策略标签**（改写 / 问题分解 / 回退原理 / 站点限定 / 方案对比）、优化后的关键词、意图、偏好（官方文档 / 教程 / 时间范围 / 指定站点），可勾选、可改词；顶部还有一行**路由建议**（这次该搜网页还是站内文章，以及理由）；
-3. **结果**：
-   - **Agent 轨迹**：多路召回 → 融合 → 质量自评 →（补救检索）→ AI 重排 → 生成速览，每步带状态与耗时，可展开看 span 级 trace；
-   - **AI 速览**：带 `[n]` 引用，点一下跳到对应结果并高亮；越界引用由程序自动剔除；
-   - **结果列表**：序号、标题、域名、原始引擎（via sogou）、被几路召回命中、摘要、0~100 匹配分、一句 AI 推荐理由；
-   - 命中提示注入特征的页面会打黄条提示，并已按不可信内容降权处理。
-   - **图片区**：网页结果下方一组 3 列网格，右上角标引擎（百度 / 360），底部标来源域与尺寸，点图直接开原图。
+传统搜索框要求用户自己完成三件事：准确表达关键词、判断该去哪里搜、从结果列表中辨别哪条可信。本项目的目标是把这三步前移到系统侧，并围绕三项工程目标设计：
+
+1. **可解释**：每个阶段的状态、耗时与输入输出都可见，不做黑箱式"一键搜索"；
+2. **可验证**：检索质量与答案质量都用可复现的指标度量，而不是主观判断；
+3. **可降级**：大模型、免费检索源任一不可用时，链路按预设策略降级，而不是整体失败。
+
+### 1.2 核心能力
+
+| 能力 | 说明 |
+|---|---|
+| 查询改写与问题分解 | 一句话拆成 3~5 个方向，带改写 / 问题分解 / 回退原理 / 站点限定 / 方案对比五类策略标签 |
+| 数据源路由 | 规划阶段给出推荐检索范围与理由，用户可覆盖 |
+| 多路召回 + RRF 融合 | 每个方向作为独立召回通道参与融合，命中路数与名次共同决定排序 |
+| 检索质量自评与补检 | 候选不足时把缺口转成新检索式补检一轮，受轮数与时间预算双重约束 |
+| AI 重排与速览 | 逐条打 0~100 匹配分并给出推荐理由；速览强制携带可跳转的引用编号 |
+| 引用体检 | 在编号合法的基础上，进一步识别同源转载、声称官方但未引用官方来源、主体与域名错位 |
+| 不可信内容防护 | 第三方内容统一按不可信处理，注入特征命中后标记并在排序中降权 |
+| 图片独立通道 | 百度 / 360 双源直连公开 JSON，单独融合排序，不与网页混排 |
+| 可观测性 | SSE 事件流、span 级 Trace、p50 / p95 聚合指标 |
+
+### 1.3 效果概览
+
+| 指标 | 结果 | 口径 |
+|---|---|---|
+| Strict Hit@10 | 25.0% | 24 条检索集，只认一手文档 |
+| Loose Hit@10 | 100% | 一手或高质量二手均算命中 |
+| 端到端要点覆盖率 | 74.5% | 50 条样本、98 个必答要点 |
+| 端到端条级全中率 | 56.0% | 一条答案覆盖全部要点才算对 |
+| 端到端 p50 / p95 | 4.1s / 5.2s | 含重排与速览生成 |
+
+### 1.4 技术栈
+
+| 层 | 选型 | 说明 |
+|---|---|---|
+| 后端 | Python 3.12 + FastAPI | 原生 async，SSE 直接以生成器返回 |
+| 前端 | Vue 3（CDN） | 无构建步骤，静态文件即可部署 |
+| 检索 | SearXNG | 聚合搜狗、360 等免费引擎，开启 JSON API |
+| 检索（第二路） | 博查 Web Search | 境内可直连，响应格式兼容 Bing |
+| 大模型 | 任意 OpenAI 兼容接口 | DeepSeek / 通义百炼 / 硅基流动 / 本地 Ollama 均可 |
+| 部署 | Docker Compose | 仅用于拉起 SearXNG，应用本身为单进程 |
 
 ---
 
-## 搜图
+## 2. 系统架构
 
-图片走**独立通道**，不与网页混排：
+### 2.1 处理流程
 
+```text
+用户输入一句话
+   │
+   ▼
+① 规划    查询改写 / 问题分解 / 数据源路由          agent/optimizer.py
+   │      → 3~5 个可选方向 + 推荐检索范围与理由
+   ▼
+② 召回    每个方向并发检索：SearXNG（搜狗 / 360）、博查、图片
+   │      → 候选入队，SSE 先推送 results.partial，不等大模型
+   ▼
+③ 融合    RRF + BM25 通道 → 转载去重 → 来源分级      fusion.py / bm25.py / authority.py
+   │
+   ▼
+④ 自评    判断 sufficient / partial / poor           agent/reviewer.py
+   │      不足且未超预算 → 生成新检索式补检一轮
+   ▼
+⑤ 重排    按匹配度打 0~100 分并给出推荐理由          agent/ranker.py
+   │
+   ▼
+⑥ 生成    流式速览，强制 [n] 引用；编号校验 + 引用体检
+   │
+   ▼
+结果页：Agent 轨迹 / AI 速览 / 网页列表 / 图片网格
 ```
+
+### 2.2 模块划分
+
+| 模块 | 职责 |
+|---|---|
+| `app/main.py` | FastAPI 入口：plan / search / SSE / trace / metrics / health |
+| `app/agent/optimizer.py` | 一句话 → 带策略的多个搜索方向 + 路由建议 |
+| `app/agent/orchestrator.py` | Agent Loop 编排：召回、融合、自评、补检、重排、生成 |
+| `app/agent/reviewer.py` | 检索质量自评与引用式流式速览 |
+| `app/agent/ranker.py` | 候选重排：打分 + 推荐理由 |
+| `app/sources/` | 召回适配器：searxng / bocha / picture / posts / users |
+| `app/fusion.py` | RRF 多路融合 |
+| `app/bm25.py` | BM25 内容相关性通道 |
+| `app/authority.py` | 来源五级判定，输出 `tier` 与 `tier_reason` |
+| `app/citation_audit.py` | 引用体检：转载合并、官方声称核验、主体核对 |
+| `app/guard.py` | 不可信内容扫描（Prompt 注入） |
+| `app/trace.py` / `app/metrics.py` | span 级 Trace 与 p50 / p95 聚合指标 |
+| `app/events.py` | Agent 事件与 SSE 帧定义 |
+| `web/` | 无构建前端（Vue 3 CDN） |
+
+### 2.3 关键设计
+
+**多路召回与 RRF 融合。** 每个改写方向、每个检索源都是一条独立通道，按 `RRF(d) = Σ w / (k + rank)` 计算融合分（默认 k=60）。相比"按 URL 去重、保留最先出现的一条"，该方式同时利用名次与命中路数：被越多通道召回、且在各自通道内排名越靠前的候选，融合分越高。
+
+**BM25 内容相关性通道。** RRF 只融合名次，不判断内容。上游把一篇主题无关的文章排在前面时，融合分依旧会高。BM25 以中文 bigram 在本次召回集内重新计算相关性，作为独立通道参与融合，权重由扫参确定（默认 0.3）。该通道只改善排序，不扩大召回覆盖面。
+
+**检索质量自评与有界补检。** 召回结束后由模型判断候选是否足以回答问题，结论为 sufficient / partial / poor。非 sufficient 且未超出 `MAX_REFINE_ROUNDS` 与 `TIME_BUDGET` 时，把缺口转写成新的检索式再召回一轮；预算耗尽则直接进入重排。
+
+**引用校验与引用体检。** 速览中的 `[n]` 引用由程序生成并校验，越界编号直接剔除。在此基础上，`citation_audit.py` 用纯规则再查三类问题：摘要高重合视为同源转载并合并计数、出现"官方 / 权威 / RFC"等措辞但引用全为社区来源、断言主体与引用域名不匹配。结果为 `weak / mixed / solid` 三档。
+
+**来源分级与来源成色。** `authority.py` 按五级顺序判定来源可信度：人工域名清单 → 法定披露渠道 → 通讯社与官方媒体 → 机构顶级域 → 投资者关系路径。每条结果携带等级与判定依据；速览上方统计前 k 条的来源构成，用于回答"这批候选里有没有一手来源"。
+
+**不可信内容防护。** 网页标题、摘要与正文全部来自第三方，进入提示词前统一包进 `<untrusted-N>` 边界，并在 system prompt 中声明其中指令不得执行。命中注入特征的条目会打标、前端提示，并在重排阶段降权。
+
+**熔断、降级与状态可视化。** SearXNG 连续失败后进入冷却期，冷却期间状态由 `/api/health` 暴露，顶栏不再显示"就绪"；免费源全部返回空时，博查自动扩展到所有方向。同一来源的多轮失败会合并为一条提示，避免轨迹被重复错误刷屏。
+
+---
+
+## 3. 功能说明
+
+### 3.1 三段式交互
+
+| 阶段 | 页面内容 | 可操作项 |
+|---|---|---|
+| 输入 | 输入框、最近搜索、示例问题 | 回车或点击开始，由模型完成理解 |
+| 选项 | 意图摘要、路由建议、3~5 个方向（策略标签 / 关键词 / 意图 / 偏好 / 理由）、检索范围 | 勾选方向、改关键词、切换网页 / 图片 / 重排 / 补检 |
+| 结果 | Agent 轨迹、来源成色、AI 速览、引用体检、网页列表、图片网格 | 点击引用跳转、展开调试信息、查看 trace 与聚合指标 |
+
+### 3.2 图片搜索
+
+图片使用独立通道，不与网页结果混排：
+
+```text
 改写方向 ─┬─ 图片·百度 ─┐
-          └─ 图片·360  ─┴─ RRF（图片内部） ─→ 单独取前 PICTURE_COUNT 张
+          └─ 图片·360  ─┴─ RRF（图片内部） ─→ 取前 PICTURE_COUNT 张
 ```
 
-- **双源直连公开 JSON，不需要 key**
-  - 百度 `https://image.baidu.com/search/acjson`（需 `Referer: https://image.baidu.com/`）
-  - 360 `https://image.so.com/j`（需 `Referer: https://image.so.com/`）
-- **同一张图被两路命中会合并加分**：`ResultItem.url` 存的是**原图地址**（每张图唯一），而不是来源页 —— 一篇文章里往往有好几张图，用来源页当 key 会让它们互相当成重复项被 RRF 合并掉；来源页放在 `extra.origin`，只用于展示。
-- **图片不进重排、不进引用**：图片的融合分和网页的匹配分不在同一量纲，混在一起排会让图片挤掉网页、或反过来。所以 `orchestrator` 里是 `results = 候选[:page_size] + 图片[:picture_count]`，重排和 `[n]` 引用编号都只作用在网页上。
-- 前端：`<a href="pic.extra.original">` 点击开原图，hover 的 tooltip 里带来源页地址。
+设计要点：
 
-配置：
+1. **双源直连公开 JSON，不需要密钥**：百度 `image.baidu.com/search/acjson` 与 360 `image.so.com/j`，均需携带对应站的 `Referer`；
+2. **以原图地址作为去重键**：同一篇文章常包含多张图片，若用来源页作 key，多张图会被 RRF 误判为重复项合并；来源页存放在 `extra.origin`，仅用于展示；
+3. **不参与重排与引用**：图片融合分与网页匹配分不在同一量纲，混排会相互挤占，因此结果按 `网页候选[:page_size] + 图片[:picture_count]` 拼接，重排与 `[n]` 编号只作用于网页；
+4. **URL 合法性校验**：百度返回的部分图片地址为加密串而非可访问链接，写入结果前校验 `http(s)://` 前缀，避免前端将其解析为相对路径。
 
 ```ini
 PICTURE_ENABLED=true
 PICTURE_COUNT=8
 ```
 
-只搜图、不跑网页检索：
+### 3.3 可观测性
 
-```bash
-curl -s http://127.0.0.1:8102/api/search \
-  -H 'Content-Type: application/json' \
-  -d '{"query":"Vue 3 响应式原理","sources":["picture"],"rerank":false,"summarize":false}' \
-  | python3 -c "import json,sys; d=json.load(sys.stdin); print(len(d['results']),'张')"
-```
-
-> 为什么不走 SearXNG 的图片引擎：`sogou images` 靠正则 `window.__INITIAL_STATE__` 取数，搜狗改版后该变量只剩路由信息，引擎返回 0 条；`bing images` 结果与 query 无关。直连百度/360 反而更稳。
->
-> 另一个坑：百度的 `fromURL` / `objURL` 是加密串（形如 `ippr_z2C$qAzdH3F...`），不是可访问链接。若不做 `http(s)://` 前缀校验，它会变成相对路径打到本地后端，点开就是 404。
+- **SSE 事件流**：`run.started` → `step.started` / `tool.completed` → `results.partial` → `summary.delta` → `run.completed`，前端在召回结束后立即渲染结果，不必等待大模型；
+- **Trace**：一次搜索记录为一棵 span 树，每个 span 包含 `latency_ms` 与 `result_size`，用于定位是哪一跳变慢；
+- **Metrics**：进程内环形缓冲聚合 p50 / p95，`/api/metrics` 直接返回；
+- **可中断**：前端通过 `fetch` + `AbortController` 读流，点击停止会真实断开连接，服务端生成器随之取消。
 
 ---
 
-## 检索源：现状与限制
+## 4. 快速开始
 
-这一节是**实测结论**，不是推测。每条路都跑过。
+### 4.1 环境要求
 
-### 结论速查
+- Docker（运行 SearXNG）
+- [uv](https://docs.astral.sh/uv/)（Python 包管理，会自动安装 Python 3.12）
+- 一个 OpenAI 兼容的大模型 API Key
+- 可选：博查 API Key（第二路网页召回，[open.bochaai.com](https://open.bochaai.com)）
 
-| 想接的源 | 现状 | 本项目怎么处理 |
-|---|---|---|
-| 搜狗网页 | 可用；但高频请求会 `302` 到验证码页（IP 级，十分钟量级恢复） | 默认引擎 + 客户端节流 `SEARXNG_MIN_INTERVAL` |
-| 360 网页 | 可用 | 默认引擎 |
-| 百度网页 | 返回反爬 HTML，SearXNG 侧 `parsing error` | 不做网页，只做**百度图片**（JSON 直连） |
-| 必应网页 | 结果降级；且 Bing Search API 已于 **2025-08-11 退役** | 不直连；第二路召回改用博查（响应兼容 Bing 格式） |
-| Google / DuckDuckGo / Brave | 境内直连超时 | 已 `disabled`；有代理可自行打开 |
-| 搜狗图片 | SearXNG 引擎已失效 | 不用，直连百度 + 360 图片 JSON |
-| **Safari** | **Safari 是浏览器，不是搜索引擎**，没有自己的索引，默认走 Google | 没有可接入的对象 |
-
-### 为什么「加个 bing 源」不是加一行配置
-
-1. **Bing Search API 于 2025-08-11 退役**。替代品是 Azure AI Foundry 的 *Grounding with Bing Search*，需要 Azure 订阅，且返回的是「带引用的生成式答案」而不是原始 URL 列表，对不上「搜索源 → 候选列表 → RRF」这条链路。
-2. **抓 RSS 也没用**。`https://cn.bing.com/search?q=...&format=rss` 能返回 200，但对本机出口 IP 是**降级结果**：实测搜「React 19 新特性」返回的全是 React 入门教程。降级结果进 RRF 会污染融合分，比没有更糟。
-3. **Google Custom Search JSON API 对新客户已关闭**，存量用户须在 2027-01-01 前迁移。
-
-所以本项目给的是第二条路：**博查（Bocha）**——境内可直连、响应格式兼容 Bing 的搜索 API，填 key 即启用：
-
-```ini
-BOCHA_API_KEY=你的key      # 注册：https://open.bochaai.com （有免费额度）
-```
-
-启用后 `_build_jobs` 会多一路「网页·博查」，只跑改写后的第一个方向（省配额），与搜狗/360 一起进 RRF。没配 key 时自动跳过，`/api/health` 里显示 `features.bocha=false`。
-
-### 免费引擎被限流时会发生什么
-
-搜狗对本机高频请求返回 `302 → https://www.sogou.com/captcha/...`。表现是**结果条数为 0，不报错**。本项目做了三件事：
-
-1. `app/sources/searxng.py` 全局节流：两次请求至少间隔 `SEARXNG_MIN_INTERVAL`（默认 0.6s），跨请求生效；
-2. 评测脚本把「检索源返回 0 条」单独记为 `error`，而不是静默算作未命中 —— 否则限流会把指标拉低，让人误以为是算法退化；
-3. 修了上游一个 bug：`searxng/patches/sogou.py` 通过 volume 挂载覆盖容器内文件。原版在 302 时直接读 `resp.next_request`，而 `allow_redirects=False` 的响应对象没有这个属性，`AttributeError` 会让整个 sogou 引擎 `unexpected crash`。
-
----
-
-## 链路设计
-
-从一句话到带引用的答案，每个环节都能在页面上看到：
-
-| 能力 | 实现 | 在哪看 |
-|---|---|---|
-| 查询改写 / 问题分解 | `agent/optimizer.py` 生成带 `strategy` 的多个方向 | 选项页策略标签 |
-| 路由（Routing） | `plan` 阶段输出 `route` + 理由 | 选项页「AI 建议检索」 |
-| 多路召回 + RRF 融合 | `app/fusion.py`，`RRF(d)=Σ w/(k+rank)`，k=60 | 结果「命中 N 路」 |
-| 检索质量自评 | `agent/reviewer.py` 判断 sufficient / partial / poor | 轨迹「质量自评」 |
-| 纠错检索 | 自评不过时把缺口变成新检索式再搜一轮（受 `MAX_REFINE_ROUNDS` 与时间预算约束） | 轨迹「补救检索」 |
-| 引用与溯源 | 速览强制带 `[n]`，程序校验编号是否存在 | 速览引用与跳转 |
-| 引用体检 | `app/citation_audit.py`：编号合法之后，再查「同源转载」「声称官方却无官方引用」「机构名与引用域名错位」 | 速览下方「引用体检」 |
-| 网页 Prompt 注入防护 | 候选包 `<untrusted-N>` + `app/guard.py` 特征扫描 | 结果黄色警示条 |
-| Agent Loop | 显式循环 + 停止条件（轮数 / 时间预算 / 自评结论） | 轨迹条数 |
-| 事件模型 | `run.started / step.started / tool.completed / results.partial / summary.delta / run.completed` | `/api/search/stream` |
-| Trace | `app/trace.py`，每个 span 记 latency_ms / result_size | 页面「调试 → 查看本次 trace」 |
-| Metrics | `app/metrics.py`，重点看 p50 / p95 | `/api/metrics` |
-| — 来源分级 | `app/authority.py`：5 级判定（清单 → 法定披露 → 通稿源头 → 机构域名 → IR 路径），每条结果带 `tier` + `tier_reason` | 结果卡片上的等级徽标（hover 看依据） |
-| — 结果集成色 | 统计前 k 条的来源构成，回答「这批里有没有一手来源」 | 速览上方的「来源成色」条 |
-| — 熔断与兜底 | SearXNG 连续失败即冷却；免费源全空时博查自动跑满所有方向 | 轨迹里的 `failover` 步骤 |
-| — 源故障可视 | 同一源失败跨轮合并成一句；`/api/health` 暴露 `searxng_state`，熔断时顶栏不再显示「就绪」 | 警告条 / 顶栏状态胶囊 |
-
----
-
-### 「官方」是怎么判的
-
-五级判定，越靠前越可信：
-
-| 顺序 | 规则 | 为什么可信 | 例子 |
-|---|---|---|---|
-| 1 | 人工域名清单 | 最精确，可单独修某一条 | `vuejs.org`、`spring.io`、`imf.org` |
-| 2 | 法定披露渠道 | 披露是法律义务，比公司官网自述更硬 | 巨潮资讯、上交所、SEC EDGAR |
-| 3 | 通讯社 / 官方媒体 | 新闻场景里它们就是通稿源头 | 新华社、路透、美联社 |
-| 4 | 机构顶级域 | 注册时就要资质，伪造不了（只能证明「是政府/高校的站」，不证明「这条是它发的」） | `.gov.cn`、`.edu.cn`、`.ac.uk` |
-| 5 | 投资者关系路径 | 覆盖域名表列不完的公司 | `ir.` 子域、`/investors`、`/annual-reports` |
-
-命中后每条结果会带一个 `tier_reason`，前端徽标 hover 能直接看到依据：「机构域名（.gov.cn，未核验发布方）」「交易所/监管法定披露」「公司投资者关系页（企业自述）」。
-
-**为什么不做到「真认证」**：whois 在 GDPR 之后大面积脱敏、HTTPS 证书的组织字段免费证书根本没有、页面自称「官网」谁都能写。这三样投入产出比都差。
-
-**边界**：域名只能回答「这是谁的站」，回答不了「这句话对不对」。`nvidia.com` 对「CUDA 怎么写」是官方，对「AI 芯片市场份额」就不是——所以 `citation_audit` 还要在断言层再查一遍「声称官方却引用二手」。
-
----
-
-### 为什么编号校验不够：一次实测
-
-同一条查询（Redlock 争议）的速览里，程序侧实际看到的漏洞有两类：
-
-| 速览原文 | 只查编号 | 加引用体检 |
-|---|---|---|
-| 「宣称互斥、避免死锁和容错特性 [4][7][8]」 | 通过 | [4] 华为云译文、[7] CSDN、[8] 火伴网，三段摘要重合 57%~61% —— 3 个角标，实际只有 2 份独立证据 |
-| 「Vue 3.4 起 defineModel 正式转正，是官方推荐的双向绑定写法 [2][6]」 | 通过 | 句子声称「官方推荐」，但 [2][6] 都是社区博客，一手依据（vuejs.org）压根不在候选里 |
-| 「最新一期 LPR 与上月持平 [1][2][3][4][5]」（金融查询实测） | 通过 | 5 个角标指向 1 个独立来源，4 处是转载 |
-
-第一种把「多方印证」变成假象，第二种让「官方」这个词失去依据。两者编号都合法，所以 `check_citations` 抓不到。
-
-`app/citation_audit.py` 用纯规则做四件事，不增加一次模型调用：
-
-1. 摘要 shingle 重合度 ≥ 45% 视为转载/翻译，用并查集把互转的引用并成一组，组数才是「独立来源」数；
-2. 句子出现「官方 / 权威 / 规范 / RFC / W3C」等词，但引用全在社区/农场 → 记为「声称官方但未引用官方来源」；
-3. 断言主体核对：句子点名「央行 / 国家统计局 / 证监会」等机构，引用的域名却不是它家（如「央行公布 LPR [1]」引的是地方站转载）→ 记为「提到 X 但未引用其官方发布」；
-4. 按引用等级给整段一个 `weak / mixed / solid`，显示在速览下方；点「哪几句 →」能看被点名的原句。
-
-第 3 条和第 2 条是两回事：第 2 条查「有没有官方依据」，第 3 条查「引用的是不是这句话的主语」。
-
-这条能力只在「结果本身缺一手来源」时才看得出价值 —— 所以它经常输出 `weak`。这不是误报，是在说真话。
-
----
-
-## 与博查（Bocha）架构的对标
-
-博查的链路是：`Intent Recognition → Multimodal Indexing（Vector/Text/Graph/AI Agents 四类索引）→ Keyword/Vector Search → BM25/RRF Ranking → Semantic Ranking → Multimodal Results → LLMs`。
-
-本项目逐格对齐，**但要先说清一个本质差异**：博查是**有索引的搜索引擎**（自建爬虫 + 向量库 + 图谱），本项目是**没有索引的搜索编排器**。图里最贵的两块（Hybrid Search 的向量库、bocha-semantic-reranker）正是他们卖的 API —— 配一个 key 就直接调用到，不需要重造。所以「达到他们水平」在本项目里的定义是：**架构同构，且每一格都能被指标验证**。
-
-| 博查的环节 | 本项目对应 | 状态 |
-|---|---|---|
-| Intent Recognition / Router | `agent/optimizer.py`：intent + route + 3~5 个带策略的方向 | ✅ 对齐（只路由数据源，未路由索引类型） |
-| Multimodal Indexing | 无自建索引。图片靠百度/360 双源，网页靠 SearXNG + 博查 | ❌ 本质差距 |
-| Keyword / Vector Search | keyword 有（上游搜索引擎给的）；**vector 没有** | ⚠️ 半格 |
-| BM25 / RRF Ranking | `app/bm25.py` 一路 BM25（中文 bigram）+ `app/fusion.py` 的 RRF | ✅ 对齐 |
-| Semantic Ranking | `agent/ranker.py`：通用 LLM 打 0~100 分 + 推荐理由 | ⚠️ 效果接近，单次调用成本高于专用 reranker |
-| Multimodal Results | 网页列表 + 图片网格，各自独立排序 | ✅ 对齐 |
-
-BM25 一路为什么值得单列：RRF 只融合「名次」，不看内容。上游把一篇讲别的框架的文章排在前面，融合分照样高。BM25 用词频/逆文档频率再算一遍相关性，作为独立通道（`BM25_WEIGHT` 控制权重）参与融合，于是「标题里真出现了 `REQUIRES_NEW`」的结果多拿一票。它只作用于**本次召回集**，所以改善的是排序，不是召回覆盖面。
-
----
-
-## 快速开始
-
-### 前置
-
-- Docker（跑 SearXNG）
-- [uv](https://docs.astral.sh/uv/)（Python 包管理，会自动装 Python 3.12）
-- 一个 OpenAI 兼容的大模型 API Key（DeepSeek / 通义百炼 / 硅基流动 / 本地 Ollama 都行）
-
-### 1. 配置
+### 4.2 配置
 
 ```bash
 cd smart-search-agent
 cp .env.example .env
-# 编辑 .env，至少填 LLM_API_KEY
+# 编辑 .env，至少填写 LLM_API_KEY
 ```
 
-`.env` 里最关键的三行：
+最关键的三行：
 
 ```ini
 LLM_BASE_URL=https://api.deepseek.com/v1
@@ -218,41 +188,36 @@ LLM_API_KEY=sk-你的key
 LLM_MODEL=deepseek-chat
 ```
 
-### 2. 启动 SearXNG
+### 4.3 启动 SearXNG
 
 ```bash
 docker compose up -d
 ```
 
-验证 JSON 接口是否可用（必须返回 JSON 而不是 HTML）：
+验证 JSON 接口可用（必须返回 JSON 而非 HTML）：
 
 ```bash
 curl "http://127.0.0.1:8888/search?q=test&format=json" | head -c 200
 ```
 
-如果返回 403 或 HTML，检查 `searxng/settings.yml`：
-- `server.limiter: false`
-- `search.formats` 包含 `json`
+若返回 403 或 HTML，检查 `searxng/settings.yml` 中 `server.limiter: false` 且 `search.formats` 包含 `json`，修改后执行 `docker compose restart`。
 
-改完执行 `docker compose restart`。
-
-### 3. 启动服务
+### 4.4 启动服务
 
 ```bash
 uv sync
 uv run uvicorn app.main:app --reload --port 8102
 ```
 
-打开 <http://127.0.0.1:8102>。
+访问 <http://127.0.0.1:8102>。
 
-> 前端用的是 Vue 3 CDN（`unpkg.com`），首次访问需要联网。离线场景请把
-> `vue.global.prod.js` 下载到 `web/` 目录，并修改 `web/index.html` 的 script 地址。
+前端通过 `unpkg.com` 加载 Vue 3。离线环境需将 `vue.global.prod.js` 下载至 `web/` 目录，并修改 `web/index.html` 的 script 地址。
 
 ---
 
-## 目录结构
+## 5. 目录结构
 
-```
+```text
 smart-search-agent/
 ├── app/
 │   ├── main.py                  # FastAPI 入口：plan / search / SSE / trace / metrics
@@ -262,14 +227,17 @@ smart-search-agent/
 │   ├── prompts.py               # 四段提示词（改写+路由 / 自评 / 重排 / 引用速览）
 │   ├── events.py                # Agent 事件与 SSE 帧
 │   ├── fusion.py                # RRF 多路融合
+│   ├── bm25.py                  # BM25 内容相关性通道
+│   ├── authority.py             # 来源五级判定
+│   ├── citation_audit.py        # 引用体检
 │   ├── guard.py                 # 不可信内容扫描（Prompt 注入）
 │   ├── trace.py                 # span 级 Trace
-│   ├── metrics.py               # p50 / p95 等聚合指标 + run 归档
+│   ├── metrics.py               # p50 / p95 聚合指标 + run 归档
 │   ├── agent/
 │   │   ├── optimizer.py         # 一句话 → 3~5 个带策略的方向 + 路由
-│   │   ├── reviewer.py          # 自评（CRAG）+ 引用式流式速览
+│   │   ├── reviewer.py          # 自评 + 引用式流式速览
 │   │   ├── ranker.py            # 结果重排：打分 + 推荐理由
-│   │   └── orchestrator.py      # Agent Loop：召回/融合/自评/补救/重排/速览
+│   │   └── orchestrator.py      # Agent Loop：召回/融合/自评/补检/重排/速览
 │   └── sources/
 │       ├── searxng.py           # 网页检索（主链路，含全局节流）
 │       ├── bocha.py             # 博查 Web Search（可选，兼容 Bing 格式）
@@ -278,10 +246,12 @@ smart-search-agent/
 │       └── users.py             # 站内用户（可选，走 pymysql）
 ├── searxng/
 │   ├── settings.yml             # 开启 JSON API + 引擎取舍
-│   └── patches/sogou.py         # 修上游 302 崩溃（volume 挂载覆盖）
+│   └── patches/sogou.py         # 修复上游 302 崩溃（volume 挂载覆盖）
 ├── eval/
-│   ├── queries.jsonl            # 24 条标注样本（域名级 + strict/loose 双口径）
-│   └── run_eval.py              # 三组配置对比，输出 Markdown + JSON 报告
+│   ├── queries.jsonl            # 24 条检索评测集（域名级标注，strict / loose 双口径）
+│   ├── run_eval.py              # 三组配置对比，输出 Markdown + JSON 报告
+│   ├── e2e_set.jsonl            # 50 条端到端评测集
+│   └── e2e_eval.py              # 要点覆盖 / 条级全中 / 越界率评测
 ├── web/                         # 无构建前端（Vue 3 CDN）
 ├── docs/                        # 截图
 └── docker-compose.yml
@@ -289,7 +259,18 @@ smart-search-agent/
 
 ---
 
-## 接口
+## 6. API 说明
+
+### 6.1 端点
+
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| POST | `/api/plan` | 提示词优化 + 路由，返回可选方向 |
+| POST | `/api/search` | 一次完整检索，返回结果与步骤记录 |
+| POST | `/api/search/stream` | 同上，以 SSE 事件流返回 |
+| GET | `/api/trace/{run_id}` | 单次运行的 span 级耗时 |
+| GET | `/api/metrics` | 聚合指标（p50 / p95） |
+| GET | `/api/health` | 依赖状态与功能开关 |
 
 ```bash
 # 1) 提示词优化 + 路由
@@ -297,87 +278,98 @@ curl -s http://127.0.0.1:8102/api/plan \
   -H 'Content-Type: application/json' \
   -d '{"text":"spring boot 3 升级踩了什么坑"}' | python3 -m json.tool
 
-# 2) 检索 + 重排（一次性拿全结果，含 steps / run_id）
+# 2) 检索 + 重排（一次性返回全量结果）
 curl -s http://127.0.0.1:8102/api/search \
   -H 'Content-Type: application/json' \
   -d '{"query":"Spring Boot 3 升级 迁移 踩坑","sources":["web"],"rerank":true}' \
   | python3 -m json.tool
 
-# 3) 检索（SSE 事件流，推荐给前端用）
+# 3) 检索（SSE 事件流）
 curl -N -X POST http://127.0.0.1:8102/api/search/stream \
   -H 'Content-Type: application/json' \
   -d '{"query":"Spring Boot 3 升级 踩坑","queries":["Spring Boot 3 迁移指南"],"sources":["web"]}'
 
-# 4) 看看这一跳慢在哪
+# 4) Trace 与聚合指标
 curl -s http://127.0.0.1:8102/api/trace/<run_id> | python3 -m json.tool
 curl -s http://127.0.0.1:8102/api/metrics | python3 -m json.tool
 
-# 5) 健康检查（会顺带诊断 SearXNG 的 JSON 开关）
+# 5) 健康检查
 curl -s http://127.0.0.1:8102/api/health | python3 -m json.tool
 ```
 
-`/api/search` 的 `queries` 支持传多个（前端勾选多个方向时）。多个 query 不再简单去重，而是各自作为一条召回通道做 RRF 融合：一条结果被越多方向命中、且在每个方向里排得越靠前，融合分越高。
+`/api/search` 的 `queries` 支持传入多个方向。多个 query 不做简单去重，而是各自作为一条召回通道参与 RRF 融合：被越多方向命中、且在各方向内排名越靠前，融合分越高。
 
-### SSE 事件
+### 6.2 SSE 事件
 
 | 事件 | 载荷 | 用途 |
 |---|---|---|
-| `run.started` | `run_id` / `queries` | 开新一次轨迹 |
-| `step.started` | `step` / `round` | 某阶段开始 |
-| `tool.completed` | `tool` / `query` / `count` / `latency_ms` | 某一路召回返回 |
-| `results.partial` | `results` / `candidates` | **召回一结束就渲染，不等大模型** |
+| `run.started` | `run_id` / `queries` | 开始一次运行 |
+| `step.started` | `step` / `round` | 阶段开始 |
+| `tool.completed` | `tool` / `query` / `count` / `latency_ms` | 单路召回返回 |
+| `results.partial` | `results` / `candidates` | 召回结束后立即渲染，不等大模型 |
 | `summary.delta` | `text` | 速览逐字追加 |
 | `run.completed` | 与 `/api/search` 响应体一致 | 定稿 |
 | `run.failed` | `error` | 失败 |
 
-前端用 `fetch` + `AbortController` 读流，点「停止」会真的断开请求，服务端生成器随之被取消，不会出现「按钮藏了但后台还在烧 token」。
-
 ---
 
-## 配置项
+## 7. 配置项
+
+### 7.1 大模型
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `LLM_BASE_URL` | `https://api.deepseek.com/v1` | 任何 OpenAI 兼容地址 |
-| `LLM_API_KEY` | 空 | 空则自动降级为「本地规则拆分关键词」 |
+| `LLM_BASE_URL` | `https://api.deepseek.com/v1` | 任意 OpenAI 兼容地址 |
+| `LLM_API_KEY` | 空 | 留空时降级为本地规则拆分关键词 |
 | `LLM_MODEL` | `deepseek-chat` | 模型名 |
-| `LLM_TEMPERATURE` | `0.2` | 建议低温度，保证 JSON 稳定 |
-| `SEARXNG_URL` | `http://127.0.0.1:8888` | 与 docker-compose 端口一致 |
-| `SEARXNG_MIN_INTERVAL` | `0.6` | 两次 SearXNG 请求的最小间隔（秒），防搜狗反爬；设 0 关闭 |
-| `RECALL_CACHE_DIR` | 空 | 召回快照目录（record & replay），searxng 与博查都会录。设了之后同 query 直接读盘，用于可复现的 A/B 测评 |
-| `CANDIDATES_PER_QUERY` | `10` | 每个 query 取前 N 条候选 |
-| `RERANK_CANDIDATES` | `30` | 最多送多少条给 LLM 打分（控制 token） |
+| `LLM_TEMPERATURE` | `0.2` | 低温度以保证 JSON 输出稳定 |
+
+### 7.2 检索与融合
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `SEARXNG_URL` | `http://127.0.0.1:8888` | 与 compose 端口一致 |
+| `SEARXNG_MIN_INTERVAL` | `0.6` | 两次 SearXNG 请求的最小间隔（秒），设 0 关闭 |
+| `CANDIDATES_PER_QUERY` | `10` | 每个方向取前 N 条候选 |
+| `RERANK_CANDIDATES` | `30` | 送入重排的最大条数（控制 token） |
 | `RESULT_TOP_N` | `10` | 最终展示条数 |
 | `CACHE_TTL` | `600` | 相同 query 的结果缓存秒数 |
-| `RRF_K` | `60` | RRF 融合的 k 值，越大则低名次权重越平 |
-| `BM25_ENABLED` | `true` | 开一路 BM25 内容相关性通道，与 RRF 一起融合 |
-| `BM25_WEIGHT` | `0.3` | BM25 通道在融合里的权重，设 0 等价于关闭（扫参结果，见下文消融节） |
-| `MAX_REFINE_ROUNDS` | `1` | 自评不过时最多补检几轮（需配 Key，设 0 关闭） |
-| `TIME_BUDGET` | `40` | 单次搜索时间预算（秒），超了就不再补检，直接出结果 |
-| `MIN_KEEP_SCORE` | `40` | 低于这个分的候选在候选充足时丢弃（开 `AUTHORITY_BOOST` 后会按成色自适应放宽） |
-| `AUTHORITY_BOOST` | `true` | 来源等级（官方 +8 / 规范 +6 / 仓库 +4 / 农场 -15）与时效参与最终排序 |
-| `TITLE_DEDUPE` | `true` | 按标题指纹合并转载（归一化后 ≥10 字才启用，避免通用标题误合并） |
-| `RERANK_BATCH_SIZE` | `12` | 重排分批大小。超过 12 条模型开始漏评，所以分批并发；调大等于「一次塞满」 |
-| `TRACE_CAPACITY` | `300` | 进程内保留多少个 run 的 trace |
-| `PICTURE_ENABLED` | `true` | 图片搜索开关。百度 + 360 双源直连，不需要 key |
-| `PICTURE_COUNT` | `8` | 结果页最多展示几张图 |
-| `BOCHA_API_KEY` | 空 | 博查 Web Search 的 key（<https://open.bochaai.com>，有免费额度，但要在「资源包」页**手动领取**）。填了才启用第二路网页召回 |
-| `BOCHA_ALL_QUERIES` | `false` | 默认只让博查跑第一个方向省配额；做源间对比时设 `true`，让每个方向都有同等质量的召回 |
+| `RRF_K` | `60` | RRF 的 k 值，越大则低名次权重越平 |
+| `BM25_ENABLED` | `true` | 是否启用 BM25 通道 |
+| `BM25_WEIGHT` | `0.3` | BM25 通道权重，设 0 等价于关闭 |
+| `AUTHORITY_BOOST` | `true` | 来源等级与时效参与排序（官方 +8 / 规范 +6 / 仓库 +4 / 农场 -15） |
+| `TITLE_DEDUPE` | `true` | 按标题指纹合并转载（归一化后不少于 10 字才启用） |
+| `MIN_KEEP_SCORE` | `40` | 候选充足时丢弃低于该分数的条目 |
+| `PICTURE_ENABLED` | `true` | 图片通道开关 |
+| `PICTURE_COUNT` | `8` | 结果页最多展示图片数 |
+
+### 7.3 Agent Loop
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `MAX_REFINE_ROUNDS` | `1` | 自评不足时最多补检轮数，设 0 关闭 |
+| `TIME_BUDGET` | `40` | 单次搜索时间预算（秒），超出即出结果 |
+| `RERANK_BATCH_SIZE` | `12` | 重排分批大小，超过 12 条模型开始漏评 |
+
+### 7.4 可观测性
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `TRACE_CAPACITY` | `300` | 进程内保留的 run 数 |
+| `RECALL_CACHE_DIR` | 空 | 召回快照目录，设置后同 query 直接读盘，用于可复现的 A/B 评测 |
+
+### 7.5 可选数据源
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `BOCHA_API_KEY` | 空 | 博查 Key，填写后启用第二路网页召回 |
+| `BOCHA_ALL_QUERIES` | `false` | 默认只让博查跑第一个方向；源间对比时设为 `true` |
 | `BOCHA_BASE_URL` | `https://api.bochaai.com/v1` | 博查接口地址 |
 | `BOCHA_TIMEOUT` | `20` | 博查超时（秒） |
-| `ES_URL` | 空 | 填了才启用「站内文章」 |
-| `MYSQL_DSN` | 空 | 填了才启用「站内用户」 |
+| `ES_URL` | 空 | 填写后启用站内文章检索（ES REST） |
+| `MYSQL_DSN` | 空 | 填写后启用站内用户检索（pymysql） |
 
-### 可选数据源：站内文章与站内用户
-
-除公开网页与图片外，也可以把自有站点的 ES 索引和 MySQL 用户表接进来，配置环境变量即启用：
-
-| 数据源 | 实现 | 是否默认启用 |
-|---|---|---|
-| 站内文章 | `sources/posts.py`（直连 ES REST，不引 SDK） | 配 `ES_URL` 后启用 |
-| 站内用户 | `sources/users.py`（pymysql） | 配 `MYSQL_DSN` 后启用 |
-
-启用站内用户需要额外装依赖：
+启用站内用户需额外安装依赖：
 
 ```bash
 uv sync --extra legacy
@@ -385,64 +377,49 @@ uv sync --extra legacy
 
 ---
 
-## 评测：把「感觉更准」换成数字
+## 8. 评测
 
-```bash
-# 先小样本试跑，确认服务通、索引没被限流
-python eval/run_eval.py --limit 3
+### 8.1 实验设计
 
-# 全量 24 条 × 3 组配置
-python eval/run_eval.py
+两套评测集分别度量检索层与答案层：
 
-# 只看某一组，或换个后端地址
-python eval/run_eval.py --modes baseline,full --base http://127.0.0.1:8102
-```
+| 评测集 | 规模 | 度量对象 | 指标 |
+|---|---|---|---|
+| `eval/queries.jsonl` | 24 条 | 正确文档是否进入前 10 | Strict / Loose 双口径 Hit@10、MRR、p50 / p95 |
+| `eval/e2e_set.jsonl` | 50 条、98 个必答要点 | 最终速览是否答到要点 | 要点覆盖率、条级全中率、越界率 |
 
-报告落在 `eval/report-YYYYMMDD-HHMM.md`，同时输出同名 `.json` 方便二次分析。
+Strict 只认一手文档（官方站、原始论文、作者本人博客）；Loose 将高质量二手总结（技术社区高赞内容）也计入命中。检索侧设置三组配置，差值即各环节增量：
 
-### 三组配置分别证明了什么
-
-| 配置 | 做了什么 | 想验证 |
+| 配置 | 组成 | 验证目标 |
 |---|---|---|
 | `baseline` | 原文单 query，不重排、不补检 | 相当于普通搜索框 |
-| `rewrite` | 改写后多个方向 + RRF 融合，仍不重排 | 多方向召回本身有没有用 |
-| `full` | 再加自评补检 + AI 重排 | 补检与重排各值多少 |
+| `rewrite` | 多方向召回 + RRF，不重排 | 改写与融合本身的收益 |
+| `full` | 叠加自评补检与 AI 重排 | 补检与重排的增量 |
 
-三组共用同一批样本与同一套指标，差值就是各环节的增量。
+样本量说明：24 条样本下每条占 4.17pp，单条翻转即构成"提升"，因此 4pp 量级的差异只作为方向性结论；MRR 等连续指标与两条以上的变化才视为可信。
 
-### 为什么是 Strict + Loose 双口径
+### 8.2 检索效果
 
-- **Strict**：只认一手文档 —— 官方站、原始论文、作者本人博客。
-- **Loose**：一手或「靠谱二手」—— 技术社区的高赞总结也算（`accept_hosts`）。
+交付配置实测（24 条，SearXNG + 博查双源）：
 
-只报一个数会得出错误结论。交付配置实测（2026-11-27，24 条，SearXNG + 博查双源）：
+| 配置 | Strict Hit@10 | Strict MRR | Loose Hit@10 | Loose MRR | p50 | p95 |
+|---|---|---|---|---|---|---|
+| `baseline` | 0.00% | 0.000 | 100.00% | 0.917 | 45ms | 243ms |
+| `rewrite` | 4.17% | 0.042 | 100.00% | 0.917 | 49ms | 161ms |
+| `full` | 25.00% | 0.250 | 100.00% | 0.854 | 6326ms | 7321ms |
 
-```
-| 配置     | Strict Hit@10 | Strict MRR | Loose Hit@10 | Loose MRR | p50    | p95    |
-| baseline | 0.00%         | 0.000      | 100.00%      | 0.917     | 45ms   | 243ms  |
-| rewrite  | 4.17%         | 0.042      | 100.00%      | 0.917     | 49ms   | 161ms  |
-| full     | 25.00%        | 0.250      | 100.00%      | 0.854     | 6326ms | 7321ms |
-```
+该轮开启召回快照，前两组的耗时仅含本地计算，不代表真实延迟；`full` 组的 6.3s 接近真实，瓶颈在重排（约 4s）。关闭快照走上游时，端到端 p50 约 6.5s、p95 约 10.9s。
 
-> 此组开着召回快照（`RECALL_CACHE_DIR`），前两组的耗时只剩本地计算，不代表真实延迟；
-> `full` 组的 6.3s 接近真实，因为瓶颈全在重排（约 4s），检索本身只占几十毫秒。
-> 关掉快照走上游时，端到端 p50 约 6.5s、p95 约 10.9s（搜狗/360 双活那轮的数据）。
+结论：
 
-四个能直接读出结论的现象：
+1. **召回链路本身没有缺口**：三组 Loose Hit@10 均为 100%，答案总能找到，问题在于排序与来源质量。
+2. **Strict 的提升来自源与排序的组合**：单靠改写仅从 0 提升到 4.17%；BM25 的术语精确匹配叠加博查的中文索引后达到 25%。剩余缺口属于检索源覆盖问题——`vuejs.org`、`docs.python.org` 等站点在所用索引中覆盖不足，继续调整排序无法弥补。
+3. **重排是双刃剑**：Strict 达到最高的同时，Loose MRR 从 0.917 降至 0.854。重排把"看起来权威"的结果前移，把"可读性好"的结果后移。需要引用溯源时开启重排，需要快速理解时关闭。
+4. **延迟主要来自大模型**：约 4s 消耗在重排，检索与融合为几十毫秒量级，因此 `TIME_BUDGET` 与 `MAX_REFINE_ROUNDS` 是必要的硬约束。
 
-1. **Loose 三组都是 100%** —— 答案总找得到，说明检索链路没坏在「召回失败」上。
-2. **Strict 从 0 → 4.17% → 25%** —— 单靠改写只能把官方文档挤进前十一次；真正拉高它的是
-   BM25（术语精确匹配）+ 博查（中文索引质量高于免费引擎）的组合。即便这样也只有 25%：
-   `vuejs.org`、`docs.python.org` 这批站点在所用索引里覆盖不足，**这是检索源问题，不是排序问题**。
-   只看 Loose 会误以为「已经不用再改」。
-3. **重排是双刃剑** —— `full` 的 Strict 最高（25%），但 Loose MRR 从 0.917 掉到 0.854：
-   它把「看着权威」的顶上去，把「读起来顺」的往后压。要引用就开重排，要快速看懂就不开。
-4. **代价全在 LLM 上** —— 6.3s 里约 4s 是重排，`rewrite`（只有检索+融合）是几十毫秒。
-   所以 `TIME_BUDGET` 和 `MAX_REFINE_ROUNDS` 是硬约束。
+### 8.3 消融实验
 
-### 消融：BM25 与博查各值多少
-
-用同一批 SearXNG 召回快照做底（`rewrite` 组零上游、可反复复现），逐项开关后看 `full` 组：
+以同一批 SearXNG 召回快照为底，逐项开关后观察 `full` 组：
 
 | 组 | BM25 权重 | 博查 | Strict Hit@10 | Loose MRR | p95 |
 |---|---|---|---|---|---|
@@ -451,172 +428,139 @@ python eval/run_eval.py --modes baseline,full --base http://127.0.0.1:8102
 | ③ | 0.6 | 开 | 20.83% | 0.896 | 7917ms |
 | ④ 交付 | 0.3 | 开 | 25.00% | 0.854 | 7321ms |
 
-- **BM25 贡献 +4.2pp Strict**（①→②），但它会压低 Loose MRR（0.889→0.795）：术语精确匹配
-  顶上来的是「标题里恰好有这个词」的页面，不一定是最好读的那篇。权重扫参（0 / 0.3 / 0.6 / 1.0）
-  后取 0.3：Loose MRR 0.917，0.6 降到 0.896，1.0 不再提升，所以默认值不是拍脑袋的。
-- **博查贡献 +8.3pp Strict、+0.10 Loose MRR**（②→③），是这轮单项收益最大的一格。
-- **两者叠加 +16.7pp**（①→④），且 p95 从 9.7s 回落到 7.3s —— 付费源快而稳，
-  少一轮超时就是省几秒。
+- BM25 带来 +4.2pp Strict，但压低 Loose MRR（0.889 → 0.795）：术语精确匹配提升的是"标题恰好包含关键词"的页面，不一定是最好读的一篇。权重经 0 / 0.3 / 0.6 / 1.0 扫参后取 0.3。
+- 博查带来 +8.3pp Strict 与 +0.10 Loose MRR，是本轮单项收益最大的一格。
+- 两者叠加 +16.7pp，同时 p95 从 9.7s 回落至 7.3s：付费源响应更快，少一轮超时即可节省数秒。
 
-> **噪声边界**：24 条样本下每条占 4.17pp，翻转一条就等于「提升」。所以 4.2pp 这一级的差异
-> 只能当方向看，不能当结论；可信的是 MRR 这类连续指标，以及「±2 条以上」的变化。
-> 想要更硬的结论，得把 `eval/dataset.jsonl` 扩到上百条 —— 这是下一件该做的事。
->
-> 四组对应的原始报告：`report-20261127-1321` / `1320` / `1318` / `1430`。
-
-### 标注怎么维护
-
-`eval/queries.jsonl` 一行一条，24 条覆盖 official / troubleshoot / compare 三类：
-
-```json
-{"id": "q01", "query": "Spring Boot 3 从 2.x 升级要改哪些配置", "category": "troubleshoot",
- "expect_hosts": ["spring.io", "docs.spring.io", "github.com"],
- "accept_hosts": ["cnblogs.com", "juejin.cn", "segmentfault.com", "blog.csdn.net"],
- "notes": "官方迁移指南 + GitHub wiki 算 strict；靠谱二手总结算 loose"}
-```
-
-用**域名**而不是完整 URL 标注：换一篇 CSDN 文章也算命中，否则标注成本高到没人愿意维护；域名级已足够区分「找到官方文档」和「只找到二手博客」。要更细时把 `expect_hosts` 换成 `expect_urls` 即可。
-
-### 两个坑
-
-1. **必须关缓存**。脚本给 `/api/search` 传 `use_cache: false`。不关的话第二、三组会命中上一次的结果，出现 1~2ms 的假延迟，三组数字互相污染。
-2. **空结果记为 error，不算 miss**。上游把请求拦了（比如搜狗 302 到验证码页）不是「没找到」，混进命中率会把均值拉低。看到 error 先排查检索源，别改算法。
-
-### 为什么开跑前要先预检
-
-一次全量评测 ≈ 24 样本 × 3 配置 × 3 个方向 ≈ **200 多次检索**。免费引擎（搜狗 / 360）对同一出口 IP 极敏感，打到这个量级**基本必然被封**；而封禁时的表现是**接口不报错、只返回 0 条**，于是报告会「看着有数字、其实全错」。
-
-所以 `run_eval.py` 开跑前先打一发真检索：拿不到结果直接退出（退出码 2），要强行跑得显式加 `--skip-preflight`。报告总览表里带「有效/总」列，有失败样本时会在表下打 ✗ 警告 —— 因为不同配置的有效样本数不一致时，**数字不可横向比较**。
-
-### 让测评可复现：召回快照
-
-真正的解法是不在测评时依赖上游：
-
-```bash
-# 1) 第一次：真实打一次上游，同时把每个 query 的召回存成 fixture
-RECALL_CACHE_DIR=eval/recall .venv/bin/python -m uvicorn app.main:app --port 8102
-
-# 2) 之后：同 query 直接读盘，换排序算法重跑完全零上游请求
-```
-
-好处：调 BM25 权重、改 `RRF_K`、试新重排策略时，A/B 对比的是**同一批候选**，结论不再被「搜狗今天心情好不好」左右。快照只记成功召回（空结果往往是反爬拦截，存下来会把脏数据带进以后的测评）。
-
-> 配额与限流的根本解法仍是配 `BOCHA_API_KEY`：付费源不会因为你跑评测就封 IP。
-
-### 改前 / 改后：同一批快照下的对照
-
-只有 searxng 录快照还不够：付费源每次返回的候选并不完全一样，两轮跑出来的差异分不清是代码还是上游抖动。现在 `RECALL_CACHE_DIR` 同时覆盖博查（文件名带 `bocha-` 前缀），评分调用也改成 `temperature=0`，A/B 才算可控。
-
-```bash
-# A 组：旧行为（关掉本次新增的三项）
-AUTHORITY_BOOST=false TITLE_DEDUPE=false RERANK_BATCH_SIZE=99 \
-  BOCHA_ALL_QUERIES=true RECALL_CACHE_DIR=eval/recall \
-  .venv/bin/python -m uvicorn app.main:app --port 8102
-
-# B 组：新行为（默认配置），并和 A 的报告对比
-.venv/bin/python eval/run_eval.py --modes full --skip-preflight \
-  --compare eval/report-20261127-2225-A.json
-```
-
-同一批 24 条 × 同一批候选的结果：
-
-| 组 | Strict | Loose MRR | 一手样本率 | p50 | p95 |
-|---|---|---|---|---|---|
-| A 旧行为（单次 30 条打分） | 20.83% | 0.882 | 20.83% | 5452ms | 28427ms |
-| B 新行为（分批 + 等级 + 去重） | 20.83% | 0.944 | 20.83% | 3336ms | 3977ms |
-
-怎么读这张表：
-
-- **Strict 没变**，一手样本率也没变 —— 说明档在我们这一侧已经到头，官方文档不在索引里，再怎么加权也变不出来。这条结论直接指向「该接哪路源」，而不是继续调排序。
-- **p95 从 28.4s 降到 4.0s**：30 条塞一个 prompt 时有过两次 28 秒超长响应，分批并发后最慢一条 4.2s。长尾比均值更影响体感。
-- **Loose MRR 0.882 → 0.944**：命中位置整体前移，主要来自转载去重腾出的名额。
-- 样本仍是 24 条，单条翻转 = 4.17pp；Strict 那一列不动才算真结论，±1 条以内都不当收益。
-
----
-
-## 端到端评测：答案有没有答到点上
-
-`run_eval.py` 的 Hit@10 只回答「对的文档有没有进前 10」。用户看到的是一段速览，中间还隔着摘录、生成、引用三道工序，每一道都会掉分。所以另起一套口径量最终答案：
-
-```bash
-.venv/bin/python eval/e2e_eval.py --limit 4     # 先试跑
-.venv/bin/python eval/e2e_eval.py               # 50 条 × 2 组配置
-```
-
-样本 `eval/e2e_set.jsonl`：50 条 query（官方文档 28 / 排错 15 / 选型对比 7），每条标 3 个要点、合计 98 个「必答」，由 LLM 裁判逐条判速览里有没有。指标三个：
-
-- **要点覆盖率**：命中要点 / 必答要点；
-- **条级全中率**：一条的全部要点都答到才算对，更接近用户体感；
-- **越界率**：速览里出现与引用资料矛盾的表述。
-
-### 裁判不能直接信：摘句硬校验
-
-裁判和生成是同一个模型，天然倾向「差不多答到了」。所以要求裁判先摘答案原句、再判覆盖，且这句必须在速览里真实存在（比对前统一去空白与标点，允许「…」拼接与个别改写，靠最长公共子串判定）。声称覆盖却摘不出原句的，一律按未覆盖记，并在报告里单列。
-
-第一版要求逐字命中，结果误伤了 10 处裁判的改写引用；改成「连续重合 ≥15 字或占原句 ≥60%」后归零。**约束太松指标虚高，太紧指标虚低**，这一步得自己校准一遍。
-
-### 50 条实测（2026-11-27）
+### 8.4 端到端答案质量
 
 | 配置 | 要点覆盖率 | 条级全中率 | 越界率 | p50 | p95 |
 |---|---|---|---|---|---|
 | 重排 + 自评补检（交付配置） | **74.5%** | **56.0%** | 2.0% | 4123ms | 5167ms |
 | 重排，关闭补检（对照） | 73.5% | 52.0% | 2.0% | 3494ms | 4360ms |
 
-同一批样本下，补检只赢 2 条、多花 0.6s —— **50 条样本上单条翻转 = 2pp，这个差距在噪声内**。分类型看：选型对比类 71% / 43%，官方文档类 78% / 61%，排错类 70% / 53%；对比类受益最明显（+7pp），因为多方向召回补的正是「另一个方案怎么说」。
+同一批样本下，补检多命中 2 条、多耗 0.6s；50 条样本下单条翻转即 2pp，该差距处于噪声范围内。分类型看，选型对比类 71% / 43%、官方文档类 78% / 61%、排错类 70% / 53%，对比类受益最明显（+7pp），因为多方向召回补充的正是"另一个方案怎么说"。
 
-### 评测抓到的真问题：速览只罗列名词
+裁判与生成使用同一模型，存在"差不多答到了"的倾向。因此评测要求裁判先摘出答案原句再判定覆盖，且该句必须在速览中真实存在（统一去空白与标点后，按最长公共子串判定）。声称覆盖但无法摘出原句的一律记为未覆盖。
 
-第一轮跑出 61%，逐条看失败样本发现不是检索的问题：
+### 8.5 迭代记录
 
-> 问「Cache-Control 常用指令」，速览写「常用指令包括 no-cache、no-store、max-age、public、private 等」——名词排了一遍，一个也没解释。问「useActionState」，速览直接写「资料未给出完整 API 签名」。
+**重排分批、来源等级与转载去重。** 同一批 24 条样本、同一批候选下的前后对照：
 
-根因有两个，都在速览这一环：
+| 组 | Strict | Loose MRR | 一手样本率 | p50 | p95 |
+|---|---|---|---|---|---|
+| 旧行为（单次 30 条打分） | 20.83% | 0.882 | 20.83% | 5452ms | 28427ms |
+| 新行为（分批 + 等级 + 去重） | 20.83% | 0.944 | 20.83% | 3336ms | 3977ms |
 
-1. `SUMMARY_USER` 限定 **60~140 字**，3 个技术要点根本装不下，只能压成名词排比；
-2. 喂给速览的每条片段截断在 **180 字**，指令表、函数签名、原因列表通常在第一段之后，还没出现就被切掉了。
+- Strict 与一手样本率均未变化，说明排序侧已到上限，官方文档不在索引中，继续加权无法产生结果；
+- p95 从 28.4s 降至 4.0s：30 条塞入单个 prompt 时出现过 28 秒超长响应，分批并发后最慢一条 4.2s；
+- Loose MRR 从 0.882 提升至 0.944，主要来自转载去重腾出的展示名额。
 
-改成 120~220 字、片段放到 300 字，并明确要求「有几个并列要点就逐个答到，不要只把名词排一遍」。同一批样本、同一套裁判下前后对照：
+**速览长度与片段截断。** 首轮端到端评测覆盖率 61%，失败样本的共性是"只罗列名词、不解释"。定位到两个参数：
+
+1. `SUMMARY_USER` 限定 60~140 字，3 个技术要点无法容纳，输出被压缩为名词排比；
+2. 送入速览的每条片段截断在 180 字，指令表与函数签名通常出现在首段之后，尚未呈现即被截断。
+
+调整为 120~220 字、片段 300 字后，同一批样本的前后对照：
 
 | 组 | 要点覆盖率 | 条级全中率 | p50 |
 |---|---|---|---|
 | 改前（140 字 / 180 字片段） | 64.3% | 40.0% | 3631ms |
 | 改后（220 字 / 300 字片段） | **74.5%** | **56.0%** | 4123ms |
 
-代价是 p50 +0.5s、输出变长约 2 倍。
+代价为 p50 增加 0.5s、输出长度约增加一倍。
 
-### 这套指标量不到的部分
+### 8.6 复现方式
 
-- **裁判同源**：同一模型判自己写的答案，摘句校验只能拦住「凭空说覆盖」，拦不住「理解偏差」。要更硬的口径得换模型或做人工抽检。
-- **要点是标的，不是唯一解**：覆盖率 74.5% 不等于「26% 答错」，有些要点只是在速览里换了位置和措辞。
-- **检索层的缺口它管不了**：Python 3.12 那条 0/2，是因为前 10 条全是 CSDN 转述、没有 python.org，速览再好也答不出 PEP 695。这属于检索源与排序的问题，得回到 `run_eval` 的 Strict 口径去看。
+```bash
+# 小样本试跑，确认服务与检索源可用
+python eval/run_eval.py --limit 3
 
+# 全量 24 条 × 3 组配置
+python eval/run_eval.py
 
+# 指定配置或后端地址
+python eval/run_eval.py --modes baseline,full --base http://127.0.0.1:8102
+
+# 端到端评测
+python eval/e2e_eval.py --limit 4
+python eval/e2e_eval.py
+```
+
+报告输出至 `eval/report-YYYYMMDD-HHMM.{md,json}`。评测需注意三点：
+
+1. **关闭结果缓存**：脚本对 `/api/search` 传入 `use_cache: false`，否则后两组会命中上一次结果，三组数据互相污染；
+2. **空结果记为 error 而非 miss**：上游拦截（如搜狗 302 至验证码页）不等于未找到，计入命中率会系统性拉低指标；
+3. **开跑前预检**：全量评测约产生 200 余次检索，免费引擎对同一出口 IP 敏感。脚本会先执行一次真实检索，失败则退出（退出码 2），可用 `--skip-preflight` 跳过。
+
+为使 A/B 对照可复现，`RECALL_CACHE_DIR` 会把 SearXNG 与博查的召回结果录为快照，后续评测直接读盘，候选集完全一致，差异只来自排序逻辑：
+
+```bash
+# 首次：真实请求上游并录制快照
+RECALL_CACHE_DIR=eval/recall .venv/bin/python -m uvicorn app.main:app --port 8102
+
+# 之后：同一 query 直接读盘，更换排序策略无需重复请求上游
+```
+
+快照只记录成功召回；空结果通常是反爬拦截，保存会把脏数据带入后续评测。
+
+### 8.7 结论与局限
+
+1. **检索源是当前主要瓶颈**：Strict 停在 25%，一手文档不在索引内，排序再怎么优化也无法产生；继续提升应优先接入更完整的检索源。
+2. **重排需要按场景开关**：它提升权威性、损失可读性，不存在对两类指标同时最优的配置。
+3. **裁判与生成同源**：摘句校验能拦住"凭空声称覆盖"，但拦不住理解偏差；更严格的口径需要更换模型或引入人工抽检。
+4. **样本规模有限**：24 条与 50 条的规模决定了结论的方向性，扩到上百条后才能得到更稳定的判断。
 
 ---
 
-## 常见问题
+## 9. 检索源现状与限制
+
+以下为实测结论，每条路径均验证过：
+
+| 检索源 | 现状 | 处理方式 |
+|---|---|---|
+| 搜狗网页 | 可用；高频请求会 302 至验证码页（IP 级，约十分钟恢复） | 默认引擎 + 客户端节流 `SEARXNG_MIN_INTERVAL` |
+| 360 网页 | 可用 | 默认引擎 |
+| 百度网页 | 返回反爬 HTML，SearXNG 解析失败 | 不接入网页，仅使用百度图片 JSON |
+| 必应网页 | 结果降级；Bing Search API 已于 2025-08-11 退役 | 不直连，第二路召回改用博查 |
+| Google / DuckDuckGo / Brave | 境内直连超时 | 已禁用，有代理时可自行开启 |
+| 搜狗图片 | SearXNG 引擎失效（页面结构改版） | 不使用，改为直连百度 + 360 图片 JSON |
+
+**关于第二路网页源。** Bing Search API 退役后，替代方案是 Azure AI Foundry 的 *Grounding with Bing Search*，需 Azure 订阅且返回生成式答案而非 URL 列表，与"检索源 → 候选列表 → RRF"的链路不兼容；抓取 Bing RSS 返回的是降级结果，进入融合反而污染排序。因此第二路选用博查：境内可直连、响应格式兼容 Bing，填写 Key 即启用。
+
+```ini
+BOCHA_API_KEY=你的key
+```
+
+启用后新增一路「网页·博查」，默认只跑改写后的第一个方向以节省配额，与搜狗 / 360 一同参与 RRF。未配置时自动跳过，`/api/health` 中 `features.bocha` 为 `false`。
+
+**免费引擎限流的处理。** 搜狗对本机高频请求返回 `302 → /captcha/...`，表现为结果条数为 0 且不报错。应对措施有三项：客户端全局节流；评测脚本将空结果单独记为 `error`；修复上游 bug——原版在 302 响应下读取 `resp.next_request`，而 `allow_redirects=False` 的响应对象没有该属性，会触发 `AttributeError` 并导致引擎崩溃。修复通过 volume 挂载 `searxng/patches/sogou.py` 覆盖容器内文件。
+
+---
+
+## 10. 常见问题
 
 | 现象 | 原因与处理 |
 |---|---|
-| 顶部显示「SearXNG 未连接」 | 容器没起来：`docker compose ps` / `docker compose logs searxng` |
-| 检索报 403 | `settings.yml` 里 `limiter: false` 没生效，改完要 `docker compose restart` |
-| 检索报「未返回 JSON」 | `search.formats` 里没有 `json` |
-| 顶部显示「LLM 未配置」 | `.env` 里 `LLM_API_KEY` 还是占位值；此时仍可用，但只做本地规则拆分，没有重排和速览 |
-| 大模型返回 400 | 换了不支持 `response_format` 的服务商？代码会自动去掉该参数重试一次；仍失败则看返回体 |
-| 图片结果是空的 | 看后端日志里「图片·百度 / 图片·360」两路的耗时与条数。超时或 4xx 说明该源临时限流；`PICTURE_ENABLED=false` 会让图片通道整体关闭 |
-| 博查报 403 `You do not have enough money or package quota` | **不是 key 写错**，是账户没有额度。博查的免费调用包要在控制台「资源包」页**手动领取**，注册不会自动到账 |
-| 博查报 401 `Invalid API KEY` | key 没复制完整，或前后带了引号 |
-| 结果里出现低分项 | 低于 40 分且候选≥5 条时会被自动丢弃；若想全部保留，把 `orchestrator.py` 里的 `score >= 40` 调低 |
-| 结果条数很少或为 0 | 先看 `docker logs smart-search-searxng`：境内直连 Google / DuckDuckGo 会超时，本项目默认只启用 sogou + 360search。可执行 `curl "http://127.0.0.1:8888/search?q=test&format=json&engines=sogou"` 逐个排查引擎 |
-| 单次搜索要 10s 以上 | 有境外引擎没禁用，每次都在等超时。在 `searxng/settings.yml` 的 `engines` 里把不可达的设为 `disabled: true`，然后 `docker compose restart` |
+| 顶部显示「SearXNG 未连接」 | 容器未启动：`docker compose ps` / `docker compose logs searxng` |
+| 检索返回 403 | `settings.yml` 中 `limiter: false` 未生效，修改后需 `docker compose restart` |
+| 检索报「未返回 JSON」 | `search.formats` 中缺少 `json` |
+| 顶部显示「LLM 未配置」 | `.env` 中 `LLM_API_KEY` 仍为占位值；此时可用，但仅做本地规则拆分，无重排与速览 |
+| 大模型返回 400 | 服务商不支持 `response_format`，代码会自动去掉该参数重试一次；仍失败则查看返回体 |
+| 图片结果为空 | 检查日志中百度 / 360 两路的耗时与条数；超时或 4xx 表示该源临时限流 |
+| 博查返回 403 `not enough money or package quota` | 账户额度不足，免费调用包需在控制台「资源包」页手动领取，注册不会自动到账 |
+| 博查返回 401 `Invalid API KEY` | Key 复制不完整或包含多余引号 |
+| 结果中出现低分项 | 低于 40 分且候选不少于 5 条时会被丢弃；可在 `orchestrator.py` 中调整阈值 |
+| 结果条数很少或为 0 | 检查 `docker logs smart-search-searxng`；境内直连 Google / DuckDuckGo 会超时，默认仅启用 sogou + 360search |
+| 单次搜索超过 10s | 存在未禁用的境外引擎，每次请求都在等待超时；在 `searxng/settings.yml` 中设为 `disabled: true` 后重启 |
 
 ---
 
-## 后续可扩展
+## 11. 后续计划
 
-- **向量重排**：网页摘要 embedding + 余弦相似度，作为 LLM 打分的补充（现在完全依赖 LLM 打分，一条 5 秒量级）
-- ~~**评测集**~~：已实现，见 [`eval/`](eval/)。检索侧 24 条双口径 + 端到端 50 条要点覆盖，两套口径互补；下一步是接人工抽检校准裁判
-- **接入第二路网页源**：博查适配层已写好，填 `BOCHA_API_KEY` 即用；也可换 Serper / Tavily / Exa，`sources/` 下新增一个文件即可
-- **多轮追问**：输入太模糊时返回「澄清式选项」，而不是硬拆搜索词
-- **结果沉淀**：把选中的网页存成知识库，供后续问答引用
-- **抓正文**：现在只用搜索摘要打分。抓正文能提高打分准确率，但要把抓取结果一律当 untrusted，且注意反爬与版权
+- **向量重排**：以网页摘要 embedding 与余弦相似度补充 LLM 打分，降低单条 5 秒量级的延迟开销
+- **评测集扩充**：检索集从 24 条扩展至上百条，并接入人工抽检校准裁判
+- **更多检索源**：适配层已模块化，新增 `sources/` 文件即可接入 Serper / Tavily / Exa
+- **多轮追问**：输入过于模糊时返回澄清式选项，而非直接拆分关键词
+- **结果沉淀**：将选中的网页存入知识库，供后续问答引用
+- **正文抓取**：当前仅基于搜索摘要打分；抓取正文可提升打分准确率，需按不可信内容处理并注意反爬与版权
