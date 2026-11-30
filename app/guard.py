@@ -1,4 +1,4 @@
-"""不可信内容防护（讲义 3.6「网页 Prompt Injection」）。
+"""不可信内容防护（网页 Prompt Injection）。
 
 搜索结果里的标题、摘要、站内文章正文全部来自第三方，按 untrusted 处理：
 

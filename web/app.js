@@ -45,7 +45,7 @@
   };
   const MIX_ORDER = ["official", "reference", "repo", "community", "farm", "unknown"];
 
-  // 与后端 strategy 字段一一对应（讲义 3.1 的几种查询优化手段）
+  // 与后端 strategy 字段一一对应（几种查询优化手段）
   const STRATEGY_LABELS = {
     rewrite: "改写",
     decompose: "问题分解",

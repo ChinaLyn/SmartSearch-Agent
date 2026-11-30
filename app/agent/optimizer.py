@@ -10,7 +10,7 @@ from ..models import PlanResponse, SearchOption
 from ..prompts import QUERY_OPTIMIZE_SYSTEM, QUERY_OPTIMIZE_USER, fill
 
 ALLOWED_TIME_RANGE = {"any", "year", "month"}
-# 讲义 3.1 的几种查询优化手段，用作方案分类
+# 几种查询优化手段，用作方案分类
 ALLOWED_STRATEGY = {"rewrite", "decompose", "step_back", "site_scoped", "compare"}
 
 # 规则降级时去掉的口语噪音

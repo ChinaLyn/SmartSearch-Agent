@@ -1,4 +1,4 @@
-"""RRF 多路融合（讲义 3.3 RRF / 3.1 RAG-Fusion）。
+"""RRF 多路融合（RRF / RAG-Fusion）。
 
     RRF(d) = Σ_i  w_i / (k + rank_i(d))
 

@@ -55,7 +55,7 @@ class Settings(BaseSettings):
     rerank_backend: str = "llm"
     bocha_rerank_model: str = "gte-rerank"
 
-    # ---------- Agent Loop（讲义 4.4）----------
+    # ---------- Agent Loop ----------
     # RRF 融合的 k 值，越大则低名次权重越平
     rrf_k: int = 60
     # BM25 通道：RRF 只看名次，这一路补内容相关性（术语/报错码/版本号尤其明显）。
@@ -77,7 +77,7 @@ class Settings(BaseSettings):
     # 重排分批大小：一批塞太多模型会漏评
     rerank_batch_size: int = 12
 
-    # ---------- 可观测性（讲义 7.2）----------
+    # ---------- 可观测性 ----------
     trace_capacity: int = 300
 
     # ---------- 旧项目能力（可选，留空即禁用）----------

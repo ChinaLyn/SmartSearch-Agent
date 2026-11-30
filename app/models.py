@@ -21,7 +21,7 @@ class SearchOption(BaseModel):
     time_range: Optional[str] = None
     site: Optional[str] = None
     reason: str = ""
-    # 改写策略（对应讲义 3.1 的几种查询优化手段）
+    # 改写策略（几种查询优化手段）
     strategy: str = "rewrite"   # rewrite | decompose | step_back | site_scoped | compare
     # 这个方向建议走哪些数据源，空表示沿用用户的勾选
     sources: List[str] = Field(default_factory=list)
@@ -31,7 +31,7 @@ class PlanResponse(BaseModel):
     text: str
     intent: str = ""
     options: List[SearchOption] = Field(default_factory=list)
-    # 路由建议（讲义 3.2 Routing）：这次该去哪些源找，以及为什么
+    # 路由建议：这次该去哪些源找，以及为什么
     route: List[str] = Field(default_factory=list)
     route_reason: str = ""
     degraded: bool = False
@@ -50,7 +50,7 @@ class SearchRequest(BaseModel):
     intent: str = ""
     rerank: bool = True
     summarize: bool = True
-    # 是否允许「自评→补救检索」这一轮（讲义 4.4 的 Loop）
+    # 是否允许「自评→补救检索」这一轮
     refine: bool = True
     # 评测与调试时关掉缓存，否则拿到的延迟是假的
     use_cache: bool = True
@@ -69,7 +69,7 @@ class ResultItem(BaseModel):
     hits: List[str] = Field(default_factory=list)   # 被哪几路召回命中
     engine: str = ""          # 原始搜索引擎
     ref: int = 0              # 速览里的引用编号 [n]
-    flagged: str = ""         # 不可信内容风险标签（讲义 3.6）
+    flagged: str = ""         # 不可信内容风险标签
     tier: str = "unknown"     # 来源等级：official/reference/repo/community/farm/unknown
     tier_reason: str = ""     # 凭什么算这个等级（给用户看的依据，如「机构域名（.gov.cn）」）
 

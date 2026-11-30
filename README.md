@@ -6,8 +6,9 @@
 
 全程以 SSE 事件流返回，前端有一条实时刷新的 **Agent 轨迹**，能看到每一步在做什么、花了多少毫秒。
 
-> 由旧项目 `yuso`（Vue3 + Spring Boot + Elastic Stack 聚合搜索）改造而来。
-> 改造原因：旧栈偏「多数据源聚合」，本需求的重点是「语义理解 + 结果质量」，Python 生态更顺手，且不再需要 MySQL/ES 作为主链路。
+![SmartSearch 主界面](docs/screenshot-home.png)
+
+技术栈：FastAPI + Vue 3（CDN，零构建）+ SearXNG / 博查双路召回 + 任意 OpenAI 兼容大模型。检索、融合、重排、引用校验全部在本仓库内完成，不需要自建索引和向量库 —— 配好模型 Key 与一路搜索源即可跑通。
 
 ---
 
@@ -15,7 +16,7 @@
 
 三个界面状态：
 
-1. **输入**：一个输入框 + 最近搜索；
+1. **输入**：一个输入框 + 最近搜索（见上图）；
 2. **选项**：AI 把一句话拆成 3~5 个搜索方向，每个方向带**策略标签**（改写 / 问题分解 / 回退原理 / 站点限定 / 方案对比）、优化后的关键词、意图、偏好（官方文档 / 教程 / 时间范围 / 指定站点），可勾选、可改词；顶部还有一行**路由建议**（这次该搜网页还是站内文章，以及理由）；
 3. **结果**：
    - **Agent 轨迹**：多路召回 → 融合 → 质量自评 →（补救检索）→ AI 重排 → 生成速览，每步带状态与耗时，可展开看 span 级 trace；
@@ -104,22 +105,24 @@ BOCHA_API_KEY=你的key      # 注册：https://open.bochaai.com （有免费额
 
 ---
 
-## 链路设计（对应 AI 知识讲义）
+## 链路设计
 
-| 讲义概念 | 本项目落地 | 在哪看 |
+从一句话到带引用的答案，每个环节都能在页面上看到：
+
+| 能力 | 实现 | 在哪看 |
 |---|---|---|
-| 3.1 查询改写 / 问题分解 | `agent/optimizer.py` 生成带 `strategy` 的多个方向 | 选项页策略标签 |
-| 3.2 路由（Routing） | `plan` 阶段输出 `route` + 理由 | 选项页「AI 建议检索」 |
-| 3.3 多路召回 + RRF 融合 | `app/fusion.py`，`RRF(d)=Σ w/(k+rank)`，k=60 | 结果「命中 N 路」 |
-| 3.3 CRAG 式自评 | `agent/reviewer.py` 判断 sufficient / partial / poor | 轨迹「质量自评」 |
-| 3.3 纠错检索 | 自评不过时把缺口变成新检索式再搜一轮（受 `MAX_REFINE_ROUNDS` 与时间预算约束） | 轨迹「补救检索」 |
-| 3.6 Citation | 速览强制带 `[n]`，程序校验编号是否存在 | 速览引用与跳转 |
-| 3.6 引用体检 | `app/citation_audit.py`：编号合法之后，再查「同源转载」「声称官方却无官方引用」「机构名与引用域名错位」 | 速览下方「引用体检」 |
-| 3.6 网页 Prompt 注入 | 候选包 `<untrusted-N>` + `app/guard.py` 特征扫描 | 结果黄色警示条 |
-| 4.4 Agent Loop | 显式循环 + 停止条件（轮数 / 时间预算 / 自评结论） | 轨迹条数 |
-| 6.3 Agent UI 事件模型 | `run.started / step.started / tool.completed / results.partial / summary.delta / run.completed` | `/api/search/stream` |
-| 7.2 Trace | `app/trace.py`，每个 span 记 latency_ms / result_size | 页面「调试 → 查看本次 trace」 |
-| 7.2 Metrics | `app/metrics.py`，重点看 p50 / p95 | `/api/metrics` |
+| 查询改写 / 问题分解 | `agent/optimizer.py` 生成带 `strategy` 的多个方向 | 选项页策略标签 |
+| 路由（Routing） | `plan` 阶段输出 `route` + 理由 | 选项页「AI 建议检索」 |
+| 多路召回 + RRF 融合 | `app/fusion.py`，`RRF(d)=Σ w/(k+rank)`，k=60 | 结果「命中 N 路」 |
+| 检索质量自评 | `agent/reviewer.py` 判断 sufficient / partial / poor | 轨迹「质量自评」 |
+| 纠错检索 | 自评不过时把缺口变成新检索式再搜一轮（受 `MAX_REFINE_ROUNDS` 与时间预算约束） | 轨迹「补救检索」 |
+| 引用与溯源 | 速览强制带 `[n]`，程序校验编号是否存在 | 速览引用与跳转 |
+| 引用体检 | `app/citation_audit.py`：编号合法之后，再查「同源转载」「声称官方却无官方引用」「机构名与引用域名错位」 | 速览下方「引用体检」 |
+| 网页 Prompt 注入防护 | 候选包 `<untrusted-N>` + `app/guard.py` 特征扫描 | 结果黄色警示条 |
+| Agent Loop | 显式循环 + 停止条件（轮数 / 时间预算 / 自评结论） | 轨迹条数 |
+| 事件模型 | `run.started / step.started / tool.completed / results.partial / summary.delta / run.completed` | `/api/search/stream` |
+| Trace | `app/trace.py`，每个 span 记 latency_ms / result_size | 页面「调试 → 查看本次 trace」 |
+| Metrics | `app/metrics.py`，重点看 p50 / p95 | `/api/metrics` |
 | — 来源分级 | `app/authority.py`：5 级判定（清单 → 法定披露 → 通稿源头 → 机构域名 → IR 路径），每条结果带 `tier` + `tier_reason` | 结果卡片上的等级徽标（hover 看依据） |
 | — 结果集成色 | 统计前 k 条的来源构成，回答「这批里有没有一手来源」 | 速览上方的「来源成色」条 |
 | — 熔断与兜底 | SearXNG 连续失败即冷却；免费源全空时博查自动跑满所有方向 | 轨迹里的 `failover` 步骤 |
@@ -280,6 +283,7 @@ smart-search-agent/
 │   ├── queries.jsonl            # 24 条标注样本（域名级 + strict/loose 双口径）
 │   └── run_eval.py              # 三组配置对比，输出 Markdown + JSON 报告
 ├── web/                         # 无构建前端（Vue 3 CDN）
+├── docs/                        # 截图
 └── docker-compose.yml
 ```
 
@@ -364,14 +368,14 @@ curl -s http://127.0.0.1:8102/api/health | python3 -m json.tool
 | `ES_URL` | 空 | 填了才启用「站内文章」 |
 | `MYSQL_DSN` | 空 | 填了才启用「站内用户」 |
 
-### 旧项目能力对照
+### 可选数据源：站内文章与站内用户
 
-| 旧项目 | 新项目 | 是否默认启用 |
+除公开网页与图片外，也可以把自有站点的 ES 索引和 MySQL 用户表接进来，配置环境变量即启用：
+
+| 数据源 | 实现 | 是否默认启用 |
 |---|---|---|
-| `SearchFacade` 并发聚合 | `agent/orchestrator.py` 并发 + 去重 + 重排 | ✅ |
-| `PictureDataSource`（JSoup 爬 Bing 图片） | `sources/picture.py`（百度 + 360 图片 JSON 双源） | ✅ |
-| `PostDataSource` + ES 检索 | `sources/posts.py`（直连 ES REST，不引 SDK） | 配 `ES_URL` 后启用 |
-| `UserDataSource` + MySQL | `sources/users.py`（pymysql） | 配 `MYSQL_DSN` 后启用 |
+| 站内文章 | `sources/posts.py`（直连 ES REST，不引 SDK） | 配 `ES_URL` 后启用 |
+| 站内用户 | `sources/users.py`（pymysql） | 配 `MYSQL_DSN` 后启用 |
 
 启用站内用户需要额外装依赖：
 
@@ -381,7 +385,7 @@ uv sync --extra legacy
 
 ---
 
-## 评测：把「感觉更准」换成数字（讲义 3.4）
+## 评测：把「感觉更准」换成数字
 
 ```bash
 # 先小样本试跑，确认服务通、索引没被限流
@@ -614,5 +618,5 @@ AUTHORITY_BOOST=false TITLE_DEDUPE=false RERANK_BATCH_SIZE=99 \
 - ~~**评测集**~~：已实现，见 [`eval/`](eval/)。检索侧 24 条双口径 + 端到端 50 条要点覆盖，两套口径互补；下一步是接人工抽检校准裁判
 - **接入第二路网页源**：博查适配层已写好，填 `BOCHA_API_KEY` 即用；也可换 Serper / Tavily / Exa，`sources/` 下新增一个文件即可
 - **多轮追问**：输入太模糊时返回「澄清式选项」，而不是硬拆搜索词
-- **结果沉淀**：把选中的网页存成知识库，供后续问答引用（讲义 5.3 Memory）
+- **结果沉淀**：把选中的网页存成知识库，供后续问答引用
 - **抓正文**：现在只用搜索摘要打分。抓正文能提高打分准确率，但要把抓取结果一律当 untrusted，且注意反爬与版权

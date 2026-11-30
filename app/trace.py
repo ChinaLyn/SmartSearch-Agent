@@ -1,4 +1,4 @@
-"""Run 级 Trace（讲义 7.2「日志 != Trace」）。
+"""Run 级 Trace（「日志 != Trace」：按 run 记录 span 树）。
 
 一次搜索是一棵因果树，而不是几行日志：
 
