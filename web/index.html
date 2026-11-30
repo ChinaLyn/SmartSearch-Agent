@@ -1,0 +1,311 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SmartSearch Agent · 智能搜索</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div id="app" v-cloak>
+    <div class="wrap">
+      <header class="topbar">
+        <div class="brand"><span class="dot"></span>SmartSearch<em>agent</em></div>
+        <div class="status">
+          <span class="pill" :class="health.llm_ready ? 'ok' : 'warn'">
+            {{ health.llm_ready ? 'LLM · ' + health.llm_model : 'LLM 未配置' }}
+          </span>
+          <span class="pill" :class="searxngPill.cls">
+            {{ searxngPill.text }}
+          </span>
+        </div>
+      </header>
+
+      <div class="banner error" v-if="error">
+        {{ error }}
+        <button class="link" @click="error = ''">关闭</button>
+      </div>
+
+      <!-- ============ 状态 1：输入 ============ -->
+      <section class="hero" v-if="stage === 'input'">
+        <h1>说一句话<br /><span class="grad">AI 帮你把搜索问清楚</span></h1>
+        <p class="sub">理解意图 → 给出可选搜索方向 → 多路召回融合 → 只留下最匹配的网页</p>
+
+        <div class="searchbar" :class="{ busy: loadingPlan }">
+          <textarea
+            v-model="text"
+            rows="2"
+            placeholder="例如：spring boot 3 升级踩了什么坑"
+            @keydown.enter.exact.prevent="onPlan"
+          ></textarea>
+          <button class="go" :disabled="loadingPlan || !text.trim()" @click="onPlan">
+            <span v-if="!loadingPlan">开始</span>
+            <span v-else class="spinner"></span>
+          </button>
+        </div>
+
+        <div class="thinking" v-if="loadingPlan">
+          <span class="spinner dark"></span> 正在理解你的需求，拆解搜索方向…
+        </div>
+
+        <div class="chips" v-if="history.length">
+          <span class="chips-label">最近</span>
+          <button v-for="item in history" :key="item" class="chip" @click="useHistory(item)">{{ item }}</button>
+        </div>
+
+        <div class="examples">
+          <button v-for="item in examples" :key="item" class="example" @click="useHistory(item)">{{ item }}</button>
+        </div>
+      </section>
+
+      <!-- ============ 状态 2：可选搜索方向 ============ -->
+      <section class="stage" v-if="stage === 'options'">
+        <div class="stage-head">
+          <div>
+            <div class="kicker">AI 理解 · {{ plan.took_ms }}ms</div>
+            <h2>{{ plan.intent || '给你拆了几个搜索方向' }}</h2>
+          </div>
+          <button class="ghost" @click="reset">重新输入</button>
+        </div>
+
+        <div class="banner warn" v-if="plan.warning">{{ plan.warning }}</div>
+
+        <div class="route-line" v-if="plan.route && plan.route.length">
+          <span class="route-label">AI 建议检索</span>
+          <span class="route-pill" v-for="r in plan.route" :key="r">{{ sourceLabel(r) }}</span>
+          <span class="route-reason" v-if="plan.route_reason">· {{ plan.route_reason }}</span>
+        </div>
+
+        <div class="opt-list">
+          <label class="opt" v-for="opt in plan.options" :key="opt.id" :class="{ on: opt.selected }">
+            <input type="checkbox" v-model="opt.selected" />
+            <div class="opt-main">
+              <div class="opt-title">
+                <span class="tag strategy" :class="'s-' + (opt.strategy || 'rewrite')">
+                  {{ strategyLabel(opt.strategy) }}
+                </span>
+                {{ opt.title }}
+              </div>
+              <div class="opt-query">
+                <code>{{ opt.query }}</code>
+                <button class="link" @click.prevent="opt.editing = !opt.editing">
+                  {{ opt.editing ? '收起' : '改关键词' }}
+                </button>
+              </div>
+              <input
+                v-if="opt.editing"
+                class="edit-input"
+                v-model="opt.query"
+                @click.prevent
+                @keydown.enter.prevent="opt.editing = false"
+              />
+              <div class="opt-meta">
+                <span class="tag" v-if="opt.intent">{{ opt.intent }}</span>
+                <span class="tag soft" v-if="opt.preference">{{ opt.preference }}</span>
+                <span class="tag soft" v-if="opt.time_range && opt.time_range !== 'any'">
+                  {{ timeLabel(opt.time_range) }}
+                </span>
+                <span class="tag soft" v-if="opt.site">{{ opt.site }}</span>
+                <span class="tag soft" v-if="opt.sources && opt.sources.length">
+                  只搜 {{ opt.sources.map(sourceLabel).join(' / ') }}
+                </span>
+              </div>
+              <div class="opt-reason" v-if="opt.reason">{{ opt.reason }}</div>
+            </div>
+          </label>
+        </div>
+
+        <div class="source-row">
+          <span class="source-label">检索范围</span>
+          <label class="src" v-for="s in sourceOptions" :key="s.key" :class="{ off: !s.available }" :title="s.available ? '' : s.hint">
+            <input type="checkbox" :value="s.key" v-model="sources" :disabled="!s.available" />
+            {{ s.label }}
+          </label>
+          <span class="spacer"></span>
+          <label class="src" title="让大模型给每条结果打相关性分并写推荐理由">
+            <input type="checkbox" v-model="rerank" /> AI 重排
+          </label>
+          <label class="src" :class="{ off: !health.llm_ready }" title="召回后自评「够不够」，不够就自动补检一轮">
+            <input type="checkbox" v-model="selfCheck" :disabled="!health.llm_ready" /> 自动补检
+          </label>
+        </div>
+
+        <div class="actions">
+          <button class="ghost" :disabled="loadingPlan" @click="onPlan">
+            {{ loadingPlan ? '重新理解中…' : '换一组' }}
+          </button>
+          <button class="go wide" :disabled="running || !selectedQueries.length" @click="onSearch">
+            <span v-if="!running">搜索 {{ selectedQueries.length }} 个方向</span>
+            <span v-else><span class="spinner"></span> 检索中…</span>
+          </button>
+        </div>
+      </section>
+
+      <!-- ============ 状态 3：结果 ============ -->
+      <section class="stage" v-if="stage === 'results'">
+        <div class="stage-head">
+          <div>
+            <div class="kicker">
+              <template v-if="running">运行中 · 已用 {{ elapsed }}s</template>
+              <template v-else>搜索完成 · {{ result.took_ms }}ms · 候选 {{ result.total }} 条</template>
+              <template v-if="result.cached"> · 命中缓存</template>
+              <template v-if="result.refined"> · 已补检一轮</template>
+            </div>
+            <h2 class="query-title">{{ result.query }}</h2>
+          </div>
+          <div class="head-actions">
+            <button class="ghost stop" v-if="running" @click="stop">停止</button>
+            <button class="ghost" :disabled="running" @click="stage = 'options'">改选项</button>
+            <button class="ghost" :disabled="running" @click="reset">新搜索</button>
+          </div>
+        </div>
+
+        <!-- Agent 轨迹：让用户看到每一步在干什么 -->
+        <div class="trace-panel">
+          <div class="trace-head">
+            <span class="trace-title">Agent 轨迹</span>
+            <span class="trace-sub" v-if="run.runId">run {{ run.runId }}</span>
+            <span class="spacer"></span>
+            <button class="link" @click="toggleDebug">{{ showDebug ? '收起调试' : '调试' }}</button>
+          </div>
+          <ol class="trace-list">
+            <li v-for="s in run.steps" :key="s.id" :class="['trace-item', s.status, s.kind]">
+              <span class="trace-dot"></span>
+              <span class="trace-name">{{ s.label }}</span>
+              <span class="trace-detail">{{ s.detail }}</span>
+              <span class="trace-ms" v-if="s.ms">{{ s.ms }}ms</span>
+            </li>
+            <li class="trace-item running" v-if="running && !run.steps.length">
+              <span class="trace-dot"></span><span class="trace-name">准备中</span>
+            </li>
+          </ol>
+          <div class="trace-debug" v-if="showDebug">
+            <div class="debug-actions">
+              <button class="link" @click="loadTrace">查看本次 trace</button>
+              <button class="link" @click="loadMetrics">查看聚合指标</button>
+              <span class="spacer"></span>
+              <span class="debug-hint">span 级耗时，用于定位是哪一跳慢</span>
+            </div>
+            <pre v-if="debugText">{{ debugText }}</pre>
+          </div>
+        </div>
+
+        <div class="banner warn" v-for="(w, i) in dedupWarnings" :key="'w' + i">{{ w }}</div>
+
+        <div class="mix" v-if="mixLabel">
+          <span class="mix-title">来源成色</span>
+          <span class="mix-label" :class="{ weak: !result.source_mix.primary }">{{ mixLabel }}</span>
+          <span
+            class="mix-item"
+            :class="['tier-' + row.key, { zero: !row.count }]"
+            v-for="row in mixRows"
+            :key="row.key"
+          >{{ row.label }} {{ row.count }}<template v-if="row.count"> · {{ row.percent }}%</template></span>
+        </div>
+
+        <div class="summary" v-if="summaryText" @click="onSummaryClick">
+          <div class="summary-label">
+            AI 速览
+            <span class="cite-hint" v-if="hasCitation">点击 [n] 可跳到对应结果</span>
+          </div>
+          <p v-html="summaryHtml"></p>
+          <div class="cite-audit" v-if="citeAudit" :class="'lv-' + citeAudit.level">
+            <span class="cite-audit-title">引用体检</span>
+            <span class="cite-audit-note">{{ citeAudit.note }}</span>
+            <span
+              class="cite-audit-claims"
+              v-if="citeClaims.length"
+              :title="citeClaims.join('\n')"
+            >哪几句 →</span>
+          </div>
+          <div class="typing" v-if="streamingSummary"><span class="spinner dark"></span></div>
+        </div>
+
+        <div class="result-list" v-if="webResults.length">
+          <article
+            class="result"
+            :class="{ flagged: item.flagged, flash: !!item.ref && highlightRef === item.ref }"
+            v-for="(item, index) in webResults"
+            :key="item.url || index"
+            :id="item.ref ? 'ref-' + item.ref : null"
+          >
+            <div class="rank" :class="'r' + Math.min(index + 1, 4)">{{ index + 1 }}</div>
+            <div class="result-body">
+              <a v-if="item.url" :href="item.url" target="_blank" rel="noopener" class="result-title">
+                {{ item.title }}
+              </a>
+              <span v-else class="result-title plain">{{ item.title }}</span>
+              <div class="result-meta">
+                <span class="src-badge">{{ item.source || '网页' }}</span>
+                <span
+                  class="tier"
+                  :class="'tier-' + item.tier"
+                  v-if="item.tier"
+                  :title="item.tier_reason || null"
+                >{{ tierLabel(item.tier) }}</span>
+                <span class="url" v-if="item.url">{{ prettyUrl(item.url) }}</span>
+                <span class="engine" v-if="item.engine">via {{ item.engine }}</span>
+                <span class="hits" v-if="item.hits && item.hits.length > 1">命中 {{ item.hits.length }} 路</span>
+                <span class="date" v-if="item.extra && item.extra.published">{{ formatDate(item.extra.published) }}</span>
+                <span class="tag soft" v-if="item.extra && item.extra.tags">{{ item.extra.tags }}</span>
+              </div>
+              <p class="snippet" v-if="item.snippet">{{ item.snippet }}</p>
+              <p class="flag" v-if="item.flagged">
+                ⚠ 页面内容含可疑指令（{{ item.flagged }}），已按不可信数据处理
+              </p>
+              <p class="reason" v-if="item.reason"><span class="ai">AI</span>{{ item.reason }}</p>
+              <p class="reason pending" v-else-if="running && !item.score">等待 AI 打分…</p>
+            </div>
+            <div class="score" :class="scoreClass(item.score)" v-if="item.score">
+              <b>{{ item.score }}</b><small>匹配</small>
+            </div>
+            <div class="ref-badge" v-if="item.ref">[{{ item.ref }}]</div>
+          </article>
+        </div>
+
+        <div class="empty" v-if="!webResults.length && !running">
+          没有匹配到网页。可以试试减少限定条件、勾选更多方向，或检查上面的错误提示。
+        </div>
+
+        <div class="pics" v-if="pictures.length">
+          <div class="pics-head">
+            图片结果 <span>{{ pictures.length }}</span>
+            <em class="pics-sub">百度 + 360 双源，按融合分排序；点图看原图</em>
+          </div>
+          <div class="pic-grid">
+            <a
+              v-for="(pic, i) in pictures"
+              :key="'p' + i"
+              :href="pic.extra.original || pic.url"
+              target="_blank"
+              rel="noopener"
+              class="pic"
+              :title="pic.title + (pic.extra.origin ? '\n来源页：' + pic.extra.origin : '')"
+            >
+              <img
+                :src="pic.extra.thumbnail || pic.extra.original"
+                :alt="pic.title"
+                loading="lazy"
+                referrerpolicy="no-referrer"
+              />
+              <span class="pic-engine">{{ (pic.extra.engine || '').replace('图片', '').trim() }}</span>
+              <span class="pic-foot">
+                <span class="pic-title">{{ pic.title }}</span>
+                <span class="pic-src">{{ pic.source }}<template v-if="pic.extra.width"> · {{ pic.extra.width }}×{{ pic.extra.height }}</template></span>
+              </span>
+            </a>
+          </div>
+        </div>
+      </section>
+
+      <footer class="foot">
+        <span>FastAPI · Vue 3 · SearXNG · RRF</span>
+        <span>{{ result.refined ? '已自动补检一轮 · ' : '' }}重排 {{ result.candidates || 0 }} 条 → 展示 {{ webResults.length }} 条网页{{ pictures.length ? ' + ' + pictures.length + ' 张图' : '' }}</span>
+      </footer>
+    </div>
+  </div>
+
+  <script src="https://unpkg.com/vue@3/dist/vue.global.prod.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,14 @@
+services:
+  searxng:
+    image: searxng/searxng:latest
+    container_name: smart-search-searxng
+    ports:
+      - "8888:8080"
+    volumes:
+      - ./searxng:/etc/searxng:rw
+      # 覆盖上游 sogou 引擎的 next_request bug，见 searxng/patches/sogou.py 顶部注释
+      - ./searxng/patches/sogou.py:/usr/local/searxng/searx/engines/sogou.py:ro
+    environment:
+      - BASE_URL=http://127.0.0.1:8888/
+      - INSTANCE_NAME=smart-search
+    restart: unless-stopped

@@ -1,0 +1,20 @@
+[project]
+name = "smart-search-agent"
+version = "0.1.0"
+description = "LLM 驱动的智能搜索：提示词优化 -> 候选方案 -> 网页检索 -> AI 重排摘要"
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.30.0",
+    "httpx>=0.27.0",
+    "pydantic>=2.7.0",
+    "pydantic-settings>=2.3.0",
+    "beautifulsoup4>=4.12.0",
+]
+
+[project.optional-dependencies]
+# 仅当需要启用「站内用户搜索」时才安装：uv sync --extra legacy
+legacy = ["pymysql>=1.1.0"]
+
+[tool.uv]
+package = false

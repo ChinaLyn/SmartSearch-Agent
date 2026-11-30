@@ -1,0 +1,72 @@
+use_default_settings: true
+
+general:
+  instance_name: "smart-search"
+
+server:
+  # 生产环境请替换成随机字符串：openssl rand -hex 32
+  secret_key: "smart-search-dev-secret-key-please-change-me"
+  bind_address: "0.0.0.0"
+  # 本地调用 API 不需要限流，打开会因为无 cookie 直接 403
+  limiter: false
+  image_proxy: false
+
+search:
+  safe_search: 0
+  autocomplete: ""
+  # 关键：后端要 JSON，必须显式开启（默认只有 html）
+  formats:
+    - html
+    - json
+
+# 引擎取舍（本机实测结论）：
+# - sogou / 360search：可直连且结果完整，作为主力；
+# - bing：www.bing.com 会 302 到 cn.bing.com，SearXNG 不跟跳转；
+#   即使把 base_url 换成 cn.bing.com，Bing 对无 cookie 的请求也会返回降级泛结果
+#   （搜“spring boot 3 jakarta”只给“Spring”，RSS 接口同样降级），所以禁用；
+# - baidu：实测（2026-11）仍走 JSON 接口但返回反爬页面，日志为
+#   `json.decoder.JSONDecodeError` / unresponsive=parsing error，继续禁用；
+#   （注意：百度**图片**可直连，走 app/sources/picture.py，不经 SearXNG）
+# - google / duckduckgo / brave：不可达，不禁用的话每次检索都要白等 10s 超时。
+#
+# 如果你本地有代理，把境外引擎改回 disabled: false，并给容器加 HTTP_PROXY。
+engines:
+  - name: sogou
+    disabled: false
+  - name: 360search
+    disabled: false
+  - name: bing
+    disabled: true
+  - name: baidu
+    disabled: true
+  - name: duckduckgo
+    disabled: true
+  - name: google cse
+    disabled: true
+  - name: brave
+    disabled: true
+
+# 图片引擎：默认只留 sogou images（实测可直连）。
+# 其余图片引擎在境内无代理时一律 timeout，留着只会让每次搜图白等 10s。
+  - name: sogou images
+    disabled: false
+  - name: bing images
+    disabled: true
+  - name: brave.images
+    disabled: true
+  - name: duckduckgo images
+    disabled: true
+  - name: google cse images
+    disabled: true
+  - name: wikicommons.images
+    disabled: true
+  - name: baidu images
+    disabled: true
+  - name: quark images
+    disabled: true
+  # pinterest 在 images 分类下默认启用，境内必超时
+  - name: pinterest
+    disabled: true
+
+ui:
+  static_use_hash: true
