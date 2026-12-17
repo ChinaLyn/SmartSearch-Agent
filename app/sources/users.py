@@ -6,8 +6,8 @@
 import asyncio
 from typing import List
 
-from ..config import Settings
-from ..models import ResultItem
+from ..core.config import Settings
+from ..core.models import ResultItem
 from .base import SourceError
 
 

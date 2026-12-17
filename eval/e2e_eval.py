@@ -45,8 +45,8 @@ ROOT = Path(__file__).resolve().parent.parent
 DATA_PATH = ROOT / "eval" / "e2e_set.jsonl"
 sys.path.insert(0, str(ROOT))
 
-from app.config import get_settings  # noqa: E402
-from app.llm import LlmClient  # noqa: E402
+from app.core.config import get_settings  # noqa: E402
+from app.core.llm import LlmClient  # noqa: E402
 
 # 两种配置：补检开 / 关。重排两边都开，否则分不清收益是谁带来的
 MODES: Dict[str, Dict[str, Any]] = {
@@ -414,7 +414,7 @@ async def main() -> int:
     parser.add_argument("--modes", default="full,no_refine", help="逗号分隔")
     parser.add_argument("--timeout", type=float, default=240.0)
     parser.add_argument("--concurrency", type=int, default=3)
-    parser.add_argument("--out", default="", help="报告路径，默认 eval/e2e-report-<时间>.md")
+    parser.add_argument("--out", default="", help="报告路径，默认 eval/reports/e2e-report-<时间>.md")
     args = parser.parse_args()
 
     cases = load_cases(args.limit)
@@ -462,8 +462,9 @@ async def main() -> int:
 
     report = build_report(cases, results, args.base, started_at)
     out = Path(args.out) if args.out else (
-        ROOT / "eval" / f"e2e-report-{datetime.now().strftime('%Y%m%d-%H%M')}.md"
+        ROOT / "eval" / "reports" / f"e2e-report-{datetime.now().strftime('%Y%m%d-%H%M')}.md"
     )
+    out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(report, "utf-8")
     out.with_suffix(".json").write_text(
         json.dumps({"cases": cases, "results": results}, ensure_ascii=False, indent=1),

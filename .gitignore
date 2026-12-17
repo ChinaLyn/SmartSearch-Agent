@@ -7,8 +7,5 @@ uv.lock
 
 # 评测产物：跑一次 eval 就会重新生成
 eval/recall/
+eval/reports/
 eval/.plan-cache.json
-eval/report-*.json
-eval/report-*.md
-eval/e2e-*.json
-eval/e2e-*.md

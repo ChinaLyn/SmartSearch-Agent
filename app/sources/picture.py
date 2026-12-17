@@ -19,7 +19,7 @@ from typing import Any, Dict, List, Optional
 
 import httpx
 
-from ..models import ResultItem
+from ..core.models import ResultItem
 from .base import SourceError, domain_of
 
 USER_AGENT = (

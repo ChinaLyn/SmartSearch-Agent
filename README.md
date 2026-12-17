@@ -10,6 +10,72 @@
 
 ---
 
+## 目录结构
+
+> 先看这张地图：按「入口 → 基础 → 流程 → 数据源 → 融合质检 → 可观测」分层，看目录就知道代码在哪。
+
+```text
+smart-search-agent/
+├── app/                          # 后端（FastAPI）
+│   ├── main.py                   # 入口：路由 / SSE 流 / 健康检查 / 静态页面
+│   ├── core/                     # 基础层：配置、模型、LLM、提示词、事件
+│   │   ├── config.py             # 配置（全部走环境变量 / .env）
+│   │   ├── models.py             # 出入参模型
+│   │   ├── llm.py                # OpenAI 兼容客户端（JSON / 流式）
+│   │   ├── prompts.py            # 四段提示词（改写+路由 / 自评 / 重排 / 引用速览）
+│   │   └── events.py             # Agent 事件与 SSE 帧
+│   ├── agent/                    # 流程层：规划 → 编排 → 各阶段实现
+│   │   ├── optimizer.py          # ① 规划：一句话 → 3~5 个带策略的方向 + 路由
+│   │   ├── orchestrator.py       # 编排门面：SearchOrchestrator（plan/search/stream）+ 缓存
+│   │   ├── stages/               # ②~⑥ 各阶段，按执行顺序排列
+│   │   │   ├── state.py          # 一次搜索的中间状态（通道 / 轮次 / 告警 / 步骤）
+│   │   │   ├── retrieve.py       # ② 召回：任务组装、并发执行、博查兜底、结果预处理
+│   │   │   ├── fuse.py           # ③ 融合：BM25 通道 + RRF 融合
+│   │   │   ├── refine.py         # ④ 自评补检：判定是否充分 → 生成补检方向
+│   │   │   ├── rerank.py         # ⑤ 重排：来源加分、时效降权、分数线过滤
+│   │   │   └── summarize.py      # ⑥ 速览：流式生成 + 引用校验 + 引用体检
+│   │   ├── reviewer.py           # 自评与速览的模型调用（judge / summarize）
+│   │   └── ranker.py             # 重排后端：LLM / 博查语义排序
+│   ├── sources/                  # 数据源适配器（每个文件一个源）
+│   │   ├── base.py               # 公共工具：URL 归一化去重、域名、SourceError
+│   │   ├── searxng.py            # 网页·SearXNG（主路，节流 + 熔断 + 召回快照）
+│   │   ├── bocha.py              # 网页·博查（可选第二路）
+│   │   ├── picture.py            # 图片·百度 + 360（公开 JSON 直连）
+│   │   ├── posts.py              # 站内文章（可选，走 ES REST）
+│   │   └── users.py              # 站内用户（可选，走 pymysql）
+│   ├── pipeline/                 # 检索后处理（纯算法，不发网络请求）
+│   │   ├── fusion.py             # RRF 多路融合 + 转载去重
+│   │   ├── bm25.py               # BM25 内容相关性通道
+│   │   ├── authority.py          # 来源五级判定
+│   │   ├── citation_audit.py     # 引用体检
+│   │   └── guard.py              # 不可信内容扫描（Prompt 注入）
+│   └── observability/            # 可观测性
+│       ├── trace.py              # span 级 Trace
+│       └── metrics.py            # p50 / p95 聚合指标 + run 归档
+├── web/                          # 前端（Vue 3 CDN，零构建）
+│   ├── index.html
+│   ├── app.js
+│   └── style.css
+├── eval/                         # 评测
+│   ├── queries.jsonl             # 24 条检索评测集（域名级标注，strict / loose 双口径）
+│   ├── run_eval.py               # 三组配置对比，输出 Markdown + JSON 报告
+│   ├── e2e_set.jsonl             # 50 条端到端评测集
+│   ├── e2e_eval.py               # 要点覆盖 / 条级全中 / 越界率评测
+│   ├── recall/                   # 召回快照（record & replay，评测可复现）
+│   └── reports/                  # 历史评测报告（生成物）
+├── searxng/                      # SearXNG 配置与补丁（docker 挂载）
+│   ├── settings.yml              # 开启 JSON API + 引擎取舍
+│   └── patches/sogou.py          # 修复上游 302 崩溃（volume 挂载覆盖）
+├── docs/                         # 文档截图
+│   └── screenshot-home.png
+├── docker-compose.yml            # 仅用于拉起 SearXNG
+├── pyproject.toml                # 依赖与工程配置
+├── .env.example                  # 环境变量样例
+└── README.md
+```
+
+---
+
 ## 1. 项目概述
 
 ### 1.1 问题与目标
@@ -68,19 +134,19 @@
 ① 规划    查询改写 / 问题分解 / 数据源路由          agent/optimizer.py
    │      → 3~5 个可选方向 + 推荐检索范围与理由
    ▼
-② 召回    每个方向并发检索：SearXNG（搜狗 / 360）、博查、图片
+② 召回    每个方向并发检索：SearXNG（搜狗 / 360）、博查、图片   agent/stages/retrieve.py
    │      → 候选入队，SSE 先推送 results.partial，不等大模型
    ▼
-③ 融合    RRF + BM25 通道 → 转载去重 → 来源分级      fusion.py / bm25.py / authority.py
+③ 融合    RRF + BM25 通道 → 转载去重 → 来源分级      agent/stages/fuse.py → pipeline/fusion.py
    │
    ▼
-④ 自评    判断 sufficient / partial / poor           agent/reviewer.py
+④ 自评    判断 sufficient / partial / poor           agent/stages/refine.py → reviewer.py
    │      不足且未超预算 → 生成新检索式补检一轮
    ▼
-⑤ 重排    按匹配度打 0~100 分并给出推荐理由          agent/ranker.py
+⑤ 重排    按匹配度打 0~100 分并给出推荐理由          agent/stages/rerank.py → ranker.py
    │
    ▼
-⑥ 生成    流式速览，强制 [n] 引用；编号校验 + 引用体检
+⑥ 生成    流式速览，强制 [n] 引用；编号校验 + 引用体检  agent/stages/summarize.py
    │
    ▼
 结果页：Agent 轨迹 / AI 速览 / 网页列表 / 图片网格
@@ -88,21 +154,22 @@
 
 ### 2.2 模块划分
 
-| 模块 | 职责 |
+| 文件 / 目录 | 职责 |
 |---|---|
 | `app/main.py` | FastAPI 入口：plan / search / SSE / trace / metrics / health |
-| `app/agent/optimizer.py` | 一句话 → 带策略的多个搜索方向 + 路由建议 |
-| `app/agent/orchestrator.py` | Agent Loop 编排：召回、融合、自评、补检、重排、生成 |
-| `app/agent/reviewer.py` | 检索质量自评与引用式流式速览 |
-| `app/agent/ranker.py` | 候选重排：打分 + 推荐理由 |
+| `app/core/` | 基础层：配置 `config.py`、模型 `models.py`、LLM `llm.py`、提示词 `prompts.py`、事件 `events.py` |
+| `app/agent/optimizer.py` | ① 规划：一句话 → 带策略的多个搜索方向 + 路由建议 |
+| `app/agent/orchestrator.py` | 编排门面：`SearchOrchestrator`（plan / search / stream）、缓存、指标与异常兜底 |
+| `app/agent/stages/` | ②~⑥ 各阶段：`state.py` 中间状态、`retrieve.py` 召回、`fuse.py` 融合、`refine.py` 自评补检、`rerank.py` 重排、`summarize.py` 速览 |
+| `app/agent/reviewer.py` | 自评与速览的模型调用（judge / summarize）+ 引用校验工具 |
+| `app/agent/ranker.py` | 重排后端：LLM 打分 / 博查语义排序 |
 | `app/sources/` | 召回适配器：searxng / bocha / picture / posts / users |
-| `app/fusion.py` | RRF 多路融合 |
-| `app/bm25.py` | BM25 内容相关性通道 |
-| `app/authority.py` | 来源五级判定，输出 `tier` 与 `tier_reason` |
-| `app/citation_audit.py` | 引用体检：转载合并、官方声称核验、主体核对 |
-| `app/guard.py` | 不可信内容扫描（Prompt 注入） |
-| `app/trace.py` / `app/metrics.py` | span 级 Trace 与 p50 / p95 聚合指标 |
-| `app/events.py` | Agent 事件与 SSE 帧定义 |
+| `app/pipeline/fusion.py` | RRF 多路融合 |
+| `app/pipeline/bm25.py` | BM25 内容相关性通道 |
+| `app/pipeline/authority.py` | 来源五级判定，输出 `tier` 与 `tier_reason` |
+| `app/pipeline/citation_audit.py` | 引用体检：转载合并、官方声称核验、主体核对 |
+| `app/pipeline/guard.py` | 不可信内容扫描（Prompt 注入） |
+| `app/observability/` | `trace.py` span 级 Trace；`metrics.py` p50 / p95 聚合指标 |
 | `web/` | 无构建前端（Vue 3 CDN） |
 
 ### 2.3 关键设计
@@ -215,53 +282,9 @@ uv run uvicorn app.main:app --reload --port 8102
 
 ---
 
-## 5. 目录结构
+## 5. API 说明
 
-```text
-smart-search-agent/
-├── app/
-│   ├── main.py                  # FastAPI 入口：plan / search / SSE / trace / metrics
-│   ├── config.py                # 配置（全部走环境变量）
-│   ├── models.py                # 出入参模型
-│   ├── llm.py                   # OpenAI 兼容客户端（含流式），无厂商 SDK
-│   ├── prompts.py               # 四段提示词（改写+路由 / 自评 / 重排 / 引用速览）
-│   ├── events.py                # Agent 事件与 SSE 帧
-│   ├── fusion.py                # RRF 多路融合
-│   ├── bm25.py                  # BM25 内容相关性通道
-│   ├── authority.py             # 来源五级判定
-│   ├── citation_audit.py        # 引用体检
-│   ├── guard.py                 # 不可信内容扫描（Prompt 注入）
-│   ├── trace.py                 # span 级 Trace
-│   ├── metrics.py               # p50 / p95 聚合指标 + run 归档
-│   ├── agent/
-│   │   ├── optimizer.py         # 一句话 → 3~5 个带策略的方向 + 路由
-│   │   ├── reviewer.py          # 自评 + 引用式流式速览
-│   │   ├── ranker.py            # 结果重排：打分 + 推荐理由
-│   │   └── orchestrator.py      # Agent Loop：召回/融合/自评/补检/重排/速览
-│   └── sources/
-│       ├── searxng.py           # 网页检索（主链路，含全局节流）
-│       ├── bocha.py             # 博查 Web Search（可选，兼容 Bing 格式）
-│       ├── picture.py           # 百度 + 360 图片（公开 JSON 直连）
-│       ├── posts.py             # 站内文章（可选，走 ES REST）
-│       └── users.py             # 站内用户（可选，走 pymysql）
-├── searxng/
-│   ├── settings.yml             # 开启 JSON API + 引擎取舍
-│   └── patches/sogou.py         # 修复上游 302 崩溃（volume 挂载覆盖）
-├── eval/
-│   ├── queries.jsonl            # 24 条检索评测集（域名级标注，strict / loose 双口径）
-│   ├── run_eval.py              # 三组配置对比，输出 Markdown + JSON 报告
-│   ├── e2e_set.jsonl            # 50 条端到端评测集
-│   └── e2e_eval.py              # 要点覆盖 / 条级全中 / 越界率评测
-├── web/                         # 无构建前端（Vue 3 CDN）
-├── docs/                        # 截图
-└── docker-compose.yml
-```
-
----
-
-## 6. API 说明
-
-### 6.1 端点
+### 5.1 端点
 
 | 方法 | 路径 | 用途 |
 |---|---|---|
@@ -299,7 +322,7 @@ curl -s http://127.0.0.1:8102/api/health | python3 -m json.tool
 
 `/api/search` 的 `queries` 支持传入多个方向。多个 query 不做简单去重，而是各自作为一条召回通道参与 RRF 融合：被越多方向命中、且在各方向内排名越靠前，融合分越高。
 
-### 6.2 SSE 事件
+### 5.2 SSE 事件
 
 | 事件 | 载荷 | 用途 |
 |---|---|---|
@@ -313,9 +336,9 @@ curl -s http://127.0.0.1:8102/api/health | python3 -m json.tool
 
 ---
 
-## 7. 配置项
+## 6. 配置项
 
-### 7.1 大模型
+### 6.1 大模型
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
@@ -324,7 +347,7 @@ curl -s http://127.0.0.1:8102/api/health | python3 -m json.tool
 | `LLM_MODEL` | `deepseek-chat` | 模型名 |
 | `LLM_TEMPERATURE` | `0.2` | 低温度以保证 JSON 输出稳定 |
 
-### 7.2 检索与融合
+### 6.2 检索与融合
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
@@ -343,7 +366,7 @@ curl -s http://127.0.0.1:8102/api/health | python3 -m json.tool
 | `PICTURE_ENABLED` | `true` | 图片通道开关 |
 | `PICTURE_COUNT` | `8` | 结果页最多展示图片数 |
 
-### 7.3 Agent Loop
+### 6.3 Agent Loop
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
@@ -351,14 +374,14 @@ curl -s http://127.0.0.1:8102/api/health | python3 -m json.tool
 | `TIME_BUDGET` | `40` | 单次搜索时间预算（秒），超出即出结果 |
 | `RERANK_BATCH_SIZE` | `12` | 重排分批大小，超过 12 条模型开始漏评 |
 
-### 7.4 可观测性
+### 6.4 可观测性
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `TRACE_CAPACITY` | `300` | 进程内保留的 run 数 |
 | `RECALL_CACHE_DIR` | 空 | 召回快照目录，设置后同 query 直接读盘，用于可复现的 A/B 评测 |
 
-### 7.5 可选数据源
+### 6.5 可选数据源
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
@@ -377,9 +400,9 @@ uv sync --extra legacy
 
 ---
 
-## 8. 评测
+## 7. 评测
 
-### 8.1 实验设计
+### 7.1 实验设计
 
 两套评测集分别度量检索层与答案层：
 
@@ -398,7 +421,7 @@ Strict 只认一手文档（官方站、原始论文、作者本人博客）；L
 
 样本量说明：24 条样本下每条占 4.17pp，单条翻转即构成"提升"，因此 4pp 量级的差异只作为方向性结论；MRR 等连续指标与两条以上的变化才视为可信。
 
-### 8.2 检索效果
+### 7.2 检索效果
 
 交付配置实测（24 条，SearXNG + 博查双源）：
 
@@ -417,7 +440,7 @@ Strict 只认一手文档（官方站、原始论文、作者本人博客）；L
 3. **重排是双刃剑**：Strict 达到最高的同时，Loose MRR 从 0.917 降至 0.854。重排把"看起来权威"的结果前移，把"可读性好"的结果后移。需要引用溯源时开启重排，需要快速理解时关闭。
 4. **延迟主要来自大模型**：约 4s 消耗在重排，检索与融合为几十毫秒量级，因此 `TIME_BUDGET` 与 `MAX_REFINE_ROUNDS` 是必要的硬约束。
 
-### 8.3 消融实验
+### 7.3 消融实验
 
 以同一批 SearXNG 召回快照为底，逐项开关后观察 `full` 组：
 
@@ -432,7 +455,7 @@ Strict 只认一手文档（官方站、原始论文、作者本人博客）；L
 - 博查带来 +8.3pp Strict 与 +0.10 Loose MRR，是本轮单项收益最大的一格。
 - 两者叠加 +16.7pp，同时 p95 从 9.7s 回落至 7.3s：付费源响应更快，少一轮超时即可节省数秒。
 
-### 8.4 端到端答案质量
+### 7.4 端到端答案质量
 
 | 配置 | 要点覆盖率 | 条级全中率 | 越界率 | p50 | p95 |
 |---|---|---|---|---|---|
@@ -443,7 +466,7 @@ Strict 只认一手文档（官方站、原始论文、作者本人博客）；L
 
 裁判与生成使用同一模型，存在"差不多答到了"的倾向。因此评测要求裁判先摘出答案原句再判定覆盖，且该句必须在速览中真实存在（统一去空白与标点后，按最长公共子串判定）。声称覆盖但无法摘出原句的一律记为未覆盖。
 
-### 8.5 迭代记录
+### 7.5 迭代记录
 
 **重排分批、来源等级与转载去重。** 同一批 24 条样本、同一批候选下的前后对照：
 
@@ -470,7 +493,7 @@ Strict 只认一手文档（官方站、原始论文、作者本人博客）；L
 
 代价为 p50 增加 0.5s、输出长度约增加一倍。
 
-### 8.6 复现方式
+### 7.6 复现方式
 
 ```bash
 # 小样本试跑，确认服务与检索源可用
@@ -487,7 +510,7 @@ python eval/e2e_eval.py --limit 4
 python eval/e2e_eval.py
 ```
 
-报告输出至 `eval/report-YYYYMMDD-HHMM.{md,json}`。评测需注意三点：
+报告输出至 `eval/reports/report-YYYYMMDD-HHMM.{md,json}`（端到端报告为 `eval/reports/e2e-report-*.{md,json}`）。评测需注意三点：
 
 1. **关闭结果缓存**：脚本对 `/api/search` 传入 `use_cache: false`，否则后两组会命中上一次结果，三组数据互相污染；
 2. **空结果记为 error 而非 miss**：上游拦截（如搜狗 302 至验证码页）不等于未找到，计入命中率会系统性拉低指标；
@@ -504,7 +527,7 @@ RECALL_CACHE_DIR=eval/recall .venv/bin/python -m uvicorn app.main:app --port 810
 
 快照只记录成功召回；空结果通常是反爬拦截，保存会把脏数据带入后续评测。
 
-### 8.7 结论与局限
+### 7.7 结论与局限
 
 1. **检索源是当前主要瓶颈**：Strict 停在 25%，一手文档不在索引内，排序再怎么优化也无法产生；继续提升应优先接入更完整的检索源。
 2. **重排需要按场景开关**：它提升权威性、损失可读性，不存在对两类指标同时最优的配置。
@@ -513,7 +536,7 @@ RECALL_CACHE_DIR=eval/recall .venv/bin/python -m uvicorn app.main:app --port 810
 
 ---
 
-## 9. 检索源现状与限制
+## 8. 检索源现状与限制
 
 以下为实测结论，每条路径均验证过：
 
@@ -538,7 +561,7 @@ BOCHA_API_KEY=你的key
 
 ---
 
-## 10. 常见问题
+## 9. 常见问题
 
 | 现象 | 原因与处理 |
 |---|---|
@@ -550,13 +573,13 @@ BOCHA_API_KEY=你的key
 | 图片结果为空 | 检查日志中百度 / 360 两路的耗时与条数；超时或 4xx 表示该源临时限流 |
 | 博查返回 403 `not enough money or package quota` | 账户额度不足，免费调用包需在控制台「资源包」页手动领取，注册不会自动到账 |
 | 博查返回 401 `Invalid API KEY` | Key 复制不完整或包含多余引号 |
-| 结果中出现低分项 | 低于 40 分且候选不少于 5 条时会被丢弃；可在 `orchestrator.py` 中调整阈值 |
+| 结果中出现低分项 | 低于 40 分且候选不少于 5 条时会被丢弃；阈值由 `MIN_KEEP_SCORE` 配置，过滤逻辑在 `app/agent/stages/rerank.py` |
 | 结果条数很少或为 0 | 检查 `docker logs smart-search-searxng`；境内直连 Google / DuckDuckGo 会超时，默认仅启用 sogou + 360search |
 | 单次搜索超过 10s | 存在未禁用的境外引擎，每次请求都在等待超时；在 `searxng/settings.yml` 中设为 `disabled: true` 后重启 |
 
 ---
 
-## 11. 后续计划
+## 10. 后续计划
 
 - **向量重排**：以网页摘要 embedding 与余弦相似度补充 LLM 打分，降低单条 5 秒量级的延迟开销
 - **评测集扩充**：检索集从 24 条扩展至上百条，并接入人工抽检校准裁判

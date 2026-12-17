@@ -18,17 +18,17 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from .agent.orchestrator import SearchOrchestrator
-from .config import get_settings
-from .events import to_sse
-from .llm import LlmClient, LlmError
-from .metrics import MetricsStore
-from .models import (
+from .core.config import get_settings
+from .core.events import to_sse
+from .core.llm import LlmClient, LlmError
+from .core.models import (
     HealthResponse,
     PlanRequest,
     PlanResponse,
     SearchRequest,
     SearchResponse,
 )
+from .observability.metrics import MetricsStore
 from .sources import searxng
 
 BASE_DIR = Path(__file__).resolve().parent.parent

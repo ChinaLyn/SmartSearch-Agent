@@ -8,8 +8,8 @@ from typing import List
 
 import httpx
 
-from ..config import Settings
-from ..models import ResultItem
+from ..core.config import Settings
+from ..core.models import ResultItem
 from .base import SourceError
 
 

@@ -19,7 +19,7 @@ import re
 from collections import Counter
 from typing import List, Sequence
 
-from .models import ResultItem
+from ..core.models import ResultItem
 
 K1 = 1.5  # 词频饱和系数
 B = 0.75  # 文档长度归一化强度

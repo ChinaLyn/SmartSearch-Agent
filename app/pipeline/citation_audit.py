@@ -20,8 +20,8 @@
 import re
 from typing import Any, Dict, List, Set, Tuple
 
+from ..core.models import ResultItem
 from .authority import domain_of
-from .models import ResultItem
 
 CITE_RE = re.compile(r"\[(\d{1,2})\]")
 # 按句号/分号/换行切句，句读符号留在句尾，展示时不用再补

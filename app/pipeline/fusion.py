@@ -14,8 +14,8 @@ from dataclasses import dataclass, field
 import re
 from typing import Dict, List, Sequence, Tuple
 
-from .models import ResultItem
-from .sources import dedupe_key
+from ..core.models import ResultItem
+from ..sources import dedupe_key
 
 DEFAULT_K = 60
 

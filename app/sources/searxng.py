@@ -19,8 +19,8 @@ from typing import List, Optional
 
 import httpx
 
-from ..config import Settings
-from ..models import ResultItem
+from ..core.config import Settings
+from ..core.models import ResultItem
 from .base import SourceError, domain_of
 
 # 熔断：连续失败/空结果时主动停一会儿，而不是每次搜索都白打上游。

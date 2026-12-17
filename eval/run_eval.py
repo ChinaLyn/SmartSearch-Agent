@@ -49,7 +49,7 @@ TOP_K = 10
 
 # 评测脚本单独运行时，项目根目录不在 sys.path 里
 sys.path.insert(0, str(ROOT))
-from app.authority import tier_of  # noqa: E402 - 必须先补 sys.path
+from app.pipeline.authority import tier_of  # noqa: E402 - 必须先补 sys.path
 
 
 def host_of(url: str) -> str:
@@ -501,7 +501,7 @@ async def main() -> int:
     parser.add_argument("--timeout", type=float, default=180.0)
     parser.add_argument("--modes", default="baseline,rewrite,full", help="逗号分隔的配置列表")
     parser.add_argument("--no-full", action="store_true", help="只跑 baseline")
-    parser.add_argument("--out", default="", help="报告输出路径，默认 eval/report-<时间>.md")
+    parser.add_argument("--out", default="", help="报告输出路径，默认 eval/reports/report-<时间>.md")
     parser.add_argument(
         "--compare", default="", help="和上份报告的 .json 对比，输出改前/改后差值"
     )
@@ -558,7 +558,12 @@ async def main() -> int:
     if args.compare:
         baseline = json.loads(Path(args.compare).read_text("utf-8"))
     report = build_report(cases, results, args.top_k, args.base, baseline)
-    out = Path(args.out) if args.out else ROOT / "eval" / f"report-{datetime.now():%Y%m%d-%H%M}.md"
+    out = (
+        Path(args.out)
+        if args.out
+        else ROOT / "eval" / "reports" / f"report-{datetime.now():%Y%m%d-%H%M}.md"
+    )
+    out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(report, encoding="utf-8")
     json_out = out.with_suffix(".json")
     json_out.write_text(
