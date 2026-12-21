@@ -12,3 +12,16 @@ services:
       - BASE_URL=http://127.0.0.1:8888/
       - INSTANCE_NAME=smart-search
     restart: unless-stopped
+
+  app:
+    build: .
+    container_name: smart-search-app
+    depends_on:
+      - searxng
+    ports:
+      - "8102:8102"
+    env_file:
+      - .env
+    environment:
+      - SEARXNG_URL=http://searxng:8080
+    restart: unless-stopped

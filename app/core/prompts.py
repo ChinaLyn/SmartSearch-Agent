@@ -11,6 +11,8 @@ QUERY_OPTIMIZE_SYSTEM = """你是资深搜索策略专家，擅长把用户的�
 你只输出 JSON 对象，不输出任何解释，不使用 markdown 代码块。"""
 
 QUERY_OPTIMIZE_USER = """当前时间：{{NOW}}
+对话历史（若为空表示首轮提问）：
+{{HISTORY}}
 用户原始输入：{{TEXT}}
 输出语言：{{LANG}}
 本次真正可用的数据源：{{SOURCES}}
@@ -34,11 +36,17 @@ QUERY_OPTIMIZE_USER = """当前时间：{{NOW}}
 4. 每个方向的 query 要能直接丢进搜索引擎：保留专有名词原文（Spring Boot、Kubernetes、Canal），
    去掉「帮我找一下」「怎么」「有哪些」「相关」等口语词，2~6 个关键词，空格分隔。
 
+5. 若用户输入过于宽泛或缺少关键限定（如只说「报错了怎么办」「推荐一个框架」且无历史上下文），
+   将 needClarification 设为 true，并在 clarifyQuestions 中给出 2~3 个简短反问选项；否则设为 false。
+   若存在对话历史且当前输入包含指代词（如「它」「这个方案」），请结合历史补全真实检索词。
+
 严格按以下 JSON 结构输出：
 {
   "intent": "技术排错",
   "route": ["web"],
   "routeReason": "需要外部最新资料，站内没有",
+  "needClarification": false,
+  "clarifyQuestions": [],
   "options": [
     {
       "title": "方向标题，不超过 18 个字，一眼能区分",
@@ -143,6 +151,21 @@ SUMMARY_USER = """用户问题：{{QUERY}}
 4. 只能引用上面真实存在的编号，宁可不写也不要编造；
 5. 确实缺资料的点可以直接说缺什么，但先把能回答的答完，不要一开始就整段交代缺口；
 6. 不加标题、不加列表、不加 markdown 修饰，只输出这一段的正文。"""
+
+
+FOLLOWUP_REWRITE_SYSTEM = """你是多轮搜索指代消解助手。根据历史对话把用户的追问改写成一个独立、完整、可直接用于搜索引擎的查询语句。
+只输出 JSON 对象，不输出任何解释。"""
+
+FOLLOWUP_REWRITE_USER = """历史对话：
+{{HISTORY}}
+
+当前用户追问：{{QUERY}}
+
+请判断当前追问是否依赖历史上下文；若依赖，补全省略的主体或限定词；若不依赖，保持原意。
+输出 JSON：
+{
+  "standaloneQuery": "改写后的独立完整查询"
+}"""
 
 
 def fill(template: str, **kwargs: str) -> str:

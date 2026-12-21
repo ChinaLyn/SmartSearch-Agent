@@ -57,20 +57,35 @@ class ResultRanker:
         self, query: str, intent: str, items: List[ResultItem]
     ) -> Tuple[List[ResultItem], str]:
         """返回 (重排后的结果, 警告)。任何异常都退化为融合排序，不阻断主链路。"""
+        ordered, warning, _, _ = await self.rank_with_meta(query, intent, items)
+        return ordered, warning
+
+    async def rank_with_meta(
+        self, query: str, intent: str, items: List[ResultItem]
+    ) -> Tuple[List[ResultItem], str, str, int]:
+        """并发安全版重排：直接返回 (结果, 警告, 后端名, 耗时ms)，不依赖实例属性。"""
         if not items:
-            return items, ""
+            return items, "", "none", 0
+        started = time.perf_counter()
         if self._bocha_ready():
             try:
-                return await self._rank_bocha(query, items)
+                ordered, warning = await self._rank_bocha(query, items)
+                elapsed = int((time.perf_counter() - started) * 1000)
+                return ordered, warning, "bocha", elapsed
             except SourceError as exc:
                 if self.settings.rerank_backend == "bocha":
                     self.last_ms = 0
                     self.last_backend = "none"
-                    return items, f"博查重排失败，已回退到融合排序：{exc}"
+                    return items, f"博查重排失败，已回退到融合排序：{exc}", "none", 0
                 ranked, warning = await self._rank_llm(query, intent, items)
+                elapsed = int((time.perf_counter() - started) * 1000)
                 prefix = f"博查重排不可用（{exc}），已改用大模型"
-                return ranked, f"{prefix}{'；' + warning if warning else ''}"
-        return await self._rank_llm(query, intent, items)
+                backend = "llm" if self.llm.ready else "none"
+                return ranked, f"{prefix}{'；' + warning if warning else ''}", backend, elapsed
+        ranked, warning = await self._rank_llm(query, intent, items)
+        elapsed = int((time.perf_counter() - started) * 1000)
+        backend = "llm" if self.llm.ready else "none"
+        return ranked, warning, backend, elapsed
 
     async def _rank_llm(
         self, query: str, intent: str, items: List[ResultItem]

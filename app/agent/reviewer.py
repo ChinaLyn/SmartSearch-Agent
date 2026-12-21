@@ -136,10 +136,14 @@ class Reviewer:
         if not picked:
             return
         # 引用编号与前端展示的序号保持一致
-        # 180 字常在正文第一段就被截断，指令表、签名、原因列表都还没出现，
-        # 速览就只能写「资料未给出」。给到 300 字，够盖住一个要点。
+        # 若开启了 Deep Read，优先注入深读提取的高相关正文（≤900 字），否则回退到 300 字摘要
         blocks = [
-            guard.wrap(item.ref or index + 1, item.title[:90], item.url[:150], (item.snippet or "")[:300])
+            guard.wrap(
+                item.ref or index + 1,
+                item.title[:90],
+                item.url[:150],
+                str(item.extra.get("deep_content") or (item.snippet or "")[:300])[:900],
+            )
             for index, item in enumerate(picked)
         ]
         prompt = fill(

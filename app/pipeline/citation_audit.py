@@ -60,6 +60,16 @@ _ENTITY_RULES: List[Tuple[Tuple[str, ...], Tuple[str, ...]]] = (
     (("W3C",), ("w3.org",)),
     (("IETF",), ("ietf.org",)),
     (("电气电子工程师学会", "IEEE"), ("ieee.org",)),
+    (("国家卫健委", "国家卫生健康委员会"), ("nhc.gov.cn",)),
+    (("国家药监局", "国家药品监督管理局"), ("nmpa.gov.cn",)),
+    (("教育部",), ("moe.gov.cn",)),
+    (("最高人民法院",), ("court.gov.cn",)),
+    (("OpenAI",), ("openai.com",)),
+    (("Anthropic",), ("anthropic.com",)),
+    (("PyTorch",), ("pytorch.org",)),
+    (("Hugging Face", "HuggingFace"), ("huggingface.co",)),
+    (("阿里云",), ("aliyun.com",)),
+    (("腾讯云",), ("cloud.tencent.com",)),
 )
 
 # 一手来源：官方站 / 规范文档 / 代码仓库
@@ -68,8 +78,11 @@ PRIMARY_TIERS = ("official", "reference", "repo")
 _SHINGLE = 10
 # 两段摘要的字符片段重合超过这个比例，就当同一份证据（转载/翻译）
 _OVERLAP = 0.45
+# 改写洗稿补充判定：字符 2-gram 重合度（用于捕获换词微调的同源改写）
+_BIGRAM_OVERLAP = 0.62
 # 摘要太短时重合度没有意义，双方都得有足够多的片段才比较
 _MIN_SHINGLES = 15
+_MIN_BIGRAMS = 20
 
 
 def _norm(text: str) -> str:
@@ -83,9 +96,16 @@ def _shingles(text: str) -> Set[str]:
     return {clean[i : i + _SHINGLE] for i in range(len(clean) - _SHINGLE + 1)}
 
 
-def _overlap(left: Set[str], right: Set[str]) -> float:
+def _bigrams(text: str) -> Set[str]:
+    clean = re.sub(r"\s+", "", _norm(text))
+    if len(clean) < 2:
+        return set()
+    return {clean[i : i + 2] for i in range(len(clean) - 1)}
+
+
+def _overlap(left: Set[str], right: Set[str], min_size: int = _MIN_SHINGLES) -> float:
     """用较短一方做分母：转载常常只截取原文一段，用并集会低估重合度。"""
-    if len(left) < _MIN_SHINGLES or len(right) < _MIN_SHINGLES:
+    if len(left) < min_size or len(right) < min_size:
         return 0.0
     return len(left & right) / min(len(left), len(right))
 
@@ -95,16 +115,23 @@ def _sentences(text: str) -> List[str]:
 
 
 def _reprint_pairs(refs: Dict[int, ResultItem]) -> List[Tuple[int, int]]:
-    """找出内容互为转载的引用编号对。"""
+    """找出内容互为转载或轻度改写的引用编号对。"""
     prints = {
         number: _shingles(item.snippet or item.title or "")
+        for number, item in refs.items()
+    }
+    bigrams = {
+        number: _bigrams(item.snippet or item.title or "")
         for number, item in refs.items()
     }
     pairs: List[Tuple[int, int]] = []
     numbers = sorted(refs)
     for offset, left in enumerate(numbers):
         for right in numbers[offset + 1 :]:
-            if _overlap(prints[left], prints[right]) >= _OVERLAP:
+            if (
+                _overlap(prints[left], prints[right]) >= _OVERLAP
+                or _overlap(bigrams[left], bigrams[right], min_size=_MIN_BIGRAMS) >= _BIGRAM_OVERLAP
+            ):
                 pairs.append((left, right))
     return pairs
 
@@ -253,6 +280,93 @@ def audit(
         "reprints": dup,
         "official_claims": official_claims,
         "entity_claims": entity_claims,
+        "semantic_warnings": [],
         "level": level,
         "note": "；".join(parts),
     }
+
+
+_RISK_NUMBER_RE = re.compile(r"\d+(?:\.\d+)?\s*(?:%|％|亿|万|倍|ms|s|秒|年|月|日|元|美元|GB|MB)")
+
+
+def extract_high_risk_sentences(
+    summary: str, valid: Set[int], max_items: int = 3
+) -> List[Tuple[str, List[int]]]:
+    """筛选含数字/百分比/日期/官方声称且带有效引用的高风险断言句。"""
+    picked: List[Tuple[str, List[int]]] = []
+    for sentence in _sentences(summary):
+        nums = [int(n) for n in CITE_RE.findall(sentence) if int(n) in valid]
+        if not nums:
+            continue
+        is_risky = bool(_RISK_NUMBER_RE.search(sentence)) or any(
+            w in sentence for w in _OFFICIAL_WORDS
+        )
+        if is_risky:
+            picked.append((sentence, sorted(set(nums))))
+        if len(picked) >= max_items:
+            break
+    return picked
+
+
+async def verify_claims_llm(
+    llm,
+    summary: str,
+    items: List[ResultItem],
+    valid: Set[int],
+    audit_report: Dict[str, Any],
+) -> Dict[str, Any]:
+    """可选的轻量语义忠实度核验：仅抽检高风险断言句是否被对应引文真实支持。"""
+    if not llm or not getattr(llm, "ready", False) or not summary:
+        return audit_report
+    risky = extract_high_risk_sentences(summary, valid)
+    if not risky:
+        return audit_report
+
+    refs = {
+        int(getattr(item, "ref", 0) or 0): item
+        for item in items
+        if int(getattr(item, "ref", 0) or 0) in valid
+    }
+    blocks: List[str] = []
+    for idx, (sentence, nums) in enumerate(risky, start=1):
+        evidences = []
+        for n in nums:
+            item = refs.get(n)
+            if not item:
+                continue
+            body = str(item.extra.get("full_text") or item.snippet or item.title or "")[:360]
+            evidences.append(f"[{n}] {item.title[:60]}: {body}")
+        blocks.append(f"#{idx} 断言：{sentence}\n引文：\n" + "\n".join(evidences))
+
+    system = (
+        "你是严谨的事实核查员。判断每条断言是否被其标注的引文内容支持。"
+        "只输出 JSON：{\"issues\":[{\"index\":1,\"reason\":\"与引文矛盾或引文未提及\"}]}；"
+        "全部支持则输出 {\"issues\":[]}。"
+    )
+    try:
+        data = await llm.chat_json(system, "\n\n".join(blocks), max_tokens=260)
+    except Exception:  # noqa: BLE001 - 核验失败只降级跳过，不影响主链路
+        return audit_report
+
+    issues = data.get("issues") if isinstance(data, dict) else None
+    if not isinstance(issues, list) or not issues:
+        return audit_report
+
+    warnings: List[Dict[str, str]] = []
+    for entry in issues:
+        if not isinstance(entry, dict):
+            continue
+        idx = int(entry.get("index") or 0)
+        reason = str(entry.get("reason") or "").strip()[:80]
+        if 1 <= idx <= len(risky) and reason:
+            warnings.append({"sentence": risky[idx - 1][0][:70], "reason": reason})
+    if not warnings:
+        return audit_report
+
+    updated = dict(audit_report)
+    updated["semantic_warnings"] = warnings
+    updated["level"] = "weak"
+    note = str(updated.get("note") or "")
+    extra = f"{len(warnings)} 句与所引原文存在语义偏差或未获支持"
+    updated["note"] = f"{note}；{extra}" if note else extra
+    return updated

@@ -43,6 +43,14 @@ class SearchState:
     source_mix: Dict[str, Any] = field(default_factory=dict)
     summary: str = ""
     citation_audit: Dict[str, Any] = field(default_factory=dict)
+    # 请求级阶段耗时与后端，避免并发请求互相覆盖单例属性
+    rerank_ms: int = 0
+    rerank_backend: str = "none"
+    summary_ms: int = 0
+    deep_read_count: int = 0
+    rewritten_query: str = ""
+    session_id: str = ""
+    usage: Dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.used_queries = list(self.queries)

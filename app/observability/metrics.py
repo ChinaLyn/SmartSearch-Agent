@@ -63,6 +63,13 @@ class MetricsStore:
         refined = sum(1 for item in runs if item.get("refined"))
         empty = sum(1 for item in runs if not item.get("results"))
 
+        prompt_tokens = sum(int((item.get("usage") or {}).get("prompt_tokens", 0)) for item in runs)
+        completion_tokens = sum(int((item.get("usage") or {}).get("completion_tokens", 0)) for item in runs)
+        total_tokens = sum(int((item.get("usage") or {}).get("total_tokens", 0)) for item in runs)
+        estimated_cost = round(
+            sum(float((item.get("usage") or {}).get("estimated_cost", 0.0)) for item in runs), 6
+        )
+
         def avg(values: List[float]) -> float:
             return round(sum(values) / len(values), 1) if values else 0.0
 
@@ -82,6 +89,13 @@ class MetricsStore:
             "retrieve_ms": {"avg": avg(retrieve), "p95": _percentile(retrieve, 0.95)},
             "rerank_ms": {"avg": avg(rerank), "p95": _percentile(rerank, 0.95)},
             "summary_ms": {"avg": avg(summary), "p95": _percentile(summary, 0.95)},
+            "tokens": {
+                "prompt_total": prompt_tokens,
+                "completion_total": completion_tokens,
+                "total": total_tokens,
+                "avg_per_run": round(total_tokens / total, 1),
+                "estimated_cost_total": estimated_cost,
+            },
             "candidates_avg": avg([float(item.get("candidates", 0)) for item in runs]),
             "results_avg": avg([float(item.get("results", 0)) for item in runs]),
             "recent": runs[-10:],

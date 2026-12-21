@@ -87,8 +87,14 @@ def fuse(
                 slots[key] = slot
             elif _TIER_RANK.get(item.tier, 0) > _TIER_RANK.get(slot.item.tier, 0):
                 # 同一篇被转载到多个站时，代表条以来源等级更高的那份为准，
-                # 否则官方文档会输给先出现的 CSDN 转载（等于把一手资料丢了）
+                # 否则官方文档会输给先出现的 CSDN 转载；同时把旧代表条自身及其已累计的转载数迁移过来
+                prev = slot.item
+                carried = int(prev.extra.get("reprints", 0))
+                if prev.url and prev.url != item.url:
+                    carried += 1
                 slot.item = item
+                if carried:
+                    slot.item.extra["reprints"] = int(slot.item.extra.get("reprints", 0)) + carried
             slot.score += channel.weight / (k + rank)
             slot.best_rank = min(slot.best_rank, rank)
             if channel.name not in slot.hits:

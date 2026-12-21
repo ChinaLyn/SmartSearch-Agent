@@ -7,7 +7,13 @@ from typing import List, Optional
 
 from ..core.llm import LlmClient, LlmError
 from ..core.models import PlanResponse, SearchOption
-from ..core.prompts import QUERY_OPTIMIZE_SYSTEM, QUERY_OPTIMIZE_USER, fill
+from ..core.prompts import (
+    FOLLOWUP_REWRITE_SYSTEM,
+    FOLLOWUP_REWRITE_USER,
+    QUERY_OPTIMIZE_SYSTEM,
+    QUERY_OPTIMIZE_USER,
+    fill,
+)
 
 ALLOWED_TIME_RANGE = {"any", "year", "month"}
 # 几种查询优化手段，用作方案分类
@@ -26,23 +32,31 @@ class QueryOptimizer:
         self.llm = llm
 
     async def plan(
-        self, text: str, language: str = "zh", sources: Optional[List[str]] = None
+        self,
+        text: str,
+        language: str = "zh",
+        sources: Optional[List[str]] = None,
+        history: str = "",
+        session_id: str = "",
     ) -> PlanResponse:
         started = time.perf_counter()
         text = (text or "").strip()
         available = sources or ["web"]
 
         if not self.llm.ready:
-            return self._degraded(
+            resp = self._degraded(
                 text,
                 started,
                 "未配置 LLM_API_KEY，已降级为本地规则拆分关键词（结果质量有限）",
                 available,
             )
+            resp.session_id = session_id
+            return resp
 
         user_prompt = fill(
             QUERY_OPTIMIZE_USER,
             NOW=datetime.now().strftime("%Y-%m-%d %H:%M"),
+            HISTORY=history or "（无）",
             TEXT=text,
             LANG=language,
             SOURCES=", ".join(available),
@@ -50,22 +64,49 @@ class QueryOptimizer:
         try:
             data = await self.llm.chat_json(QUERY_OPTIMIZE_SYSTEM, user_prompt)
         except LlmError as exc:
-            return self._degraded(text, started, f"大模型改写失败，已降级：{exc}", available)
+            resp = self._degraded(text, started, f"大模型改写失败，已降级：{exc}", available)
+            resp.session_id = session_id
+            return resp
 
         options = self._normalize(data, available)
         if not options:
-            return self._degraded(text, started, "大模型未给出有效方案，已降级为本地规则", available)
+            resp = self._degraded(text, started, "大模型未给出有效方案，已降级为本地规则", available)
+            resp.session_id = session_id
+            return resp
 
         intent = str(data.get("intent") or "").strip()[:30]
         route, route_reason = self._route(data, available)
+        need_clarify = bool(data.get("needClarification") or data.get("need_clarification"))
+        raw_qs = data.get("clarifyQuestions") or data.get("clarify_questions") or []
+        clarify_questions = [str(q).strip()[:80] for q in raw_qs if str(q).strip()][:3]
+        if not clarify_questions:
+            need_clarify = False
         return PlanResponse(
             text=text,
             intent=intent,
             options=options,
             route=route,
             route_reason=route_reason,
+            need_clarification=need_clarify,
+            clarify_questions=clarify_questions,
+            session_id=session_id,
             took_ms=int((time.perf_counter() - started) * 1000),
         )
+
+    async def rewrite_followup(self, query: str, history: str) -> str:
+        """结合多轮历史做指代消解；无历史、无 LLM 或调用失败时返回原 query。"""
+        if not history or not self.llm.ready:
+            return query
+        prompt = fill(FOLLOWUP_REWRITE_USER, HISTORY=history, QUERY=query)
+        try:
+            data = await self.llm.chat_json(FOLLOWUP_REWRITE_SYSTEM, prompt)
+        except LlmError:
+            return query
+        if isinstance(data, dict):
+            rewritten = str(data.get("standaloneQuery") or data.get("standalone_query") or "").strip()
+            if rewritten:
+                return rewritten[:200]
+        return query
 
     @staticmethod
     def _route(data: dict, sources: List[str]) -> tuple:

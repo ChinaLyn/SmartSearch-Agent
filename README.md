@@ -1,6 +1,6 @@
 # SmartSearch Agent
 
-> 面向中文技术问题的检索增强搜索 Agent：先把问题问清楚，再决定搜什么，最后给出带引用的答案。
+> 面向通用实时信息检索的多源聚合搜索 Agent（支持网页与图片检索）：先把问题问清楚，再决定去哪搜、怎么搜，最后给出证据可溯源的答案。
 
 ![SmartSearch 主界面](docs/screenshot-home.png)
 
@@ -17,29 +17,34 @@
 ```text
 smart-search-agent/
 ├── app/                          # 后端（FastAPI）
-│   ├── main.py                   # 入口：路由 / SSE 流 / 健康检查 / 静态页面
-│   ├── core/                     # 基础层：配置、模型、LLM、提示词、事件
+│   ├── main.py                   # 入口：plan / search / SSE / agent / session / trace / metrics
+│   ├── mcp_server.py             # 标准 MCP Server（FastMCP）：smart_search / plan_query / read_webpage
+│   ├── core/                     # 基础层：配置、模型、LLM、提示词、事件、会话
 │   │   ├── config.py             # 配置（全部走环境变量 / .env）
-│   │   ├── models.py             # 出入参模型
-│   │   ├── llm.py                # OpenAI 兼容客户端（JSON / 流式）
-│   │   ├── prompts.py            # 四段提示词（改写+路由 / 自评 / 重排 / 引用速览）
+│   │   ├── models.py             # 出入参模型（含 usage / session / clarification）
+│   │   ├── llm.py                # OpenAI 兼容客户端（JSON / 流式 / Function Calling / 重试限流 / Token 追踪）
+│   │   ├── prompts.py            # 提示词模板（改写+澄清 / 指代消解 / 自评 / 重排 / 引用速览）
+│   │   ├── session.py            # 多轮会话存储（LRU + TTL）
 │   │   └── events.py             # Agent 事件与 SSE 帧
-│   ├── agent/                    # 流程层：规划 → 编排 → 各阶段实现
-│   │   ├── optimizer.py          # ① 规划：一句话 → 3~5 个带策略的方向 + 路由
-│   │   ├── orchestrator.py       # 编排门面：SearchOrchestrator（plan/search/stream）+ 缓存
+│   ├── agent/                    # 流程层：规划 → 编排 → 工具调用 → 各阶段实现
+│   │   ├── optimizer.py          # ① 规划：改写 + 路由 + 模糊澄清 + 多轮指代消解
+│   │   ├── orchestrator.py       # 编排门面：SearchOrchestrator（plan/search/stream）+ LRU 缓存
+│   │   ├── tools.py              # 原生 Function Calling 动态工具调用 Agent（ToolAgent）
 │   │   ├── stages/               # ②~⑥ 各阶段，按执行顺序排列
-│   │   │   ├── state.py          # 一次搜索的中间状态（通道 / 轮次 / 告警 / 步骤）
-│   │   │   ├── retrieve.py       # ② 召回：任务组装、并发执行、博查兜底、结果预处理
+│   │   │   ├── state.py          # 请求级中间状态（通道 / 阶段耗时 / 用量 / 会话）
+│   │   │   ├── retrieve.py       # ② 召回：多搜索源并发执行、博查兜底、结果预处理
 │   │   │   ├── fuse.py           # ③ 融合：BM25 通道 + RRF 融合
 │   │   │   ├── refine.py         # ④ 自评补检：判定是否充分 → 生成补检方向
 │   │   │   ├── rerank.py         # ⑤ 重排：来源加分、时效降权、分数线过滤
-│   │   │   └── summarize.py      # ⑥ 速览：流式生成 + 引用校验 + 引用体检
+│   │   │   └── summarize.py      # ⑥ 速览：按需正文深读 + 流式生成 + 引用校验 + 引用体检
 │   │   ├── reviewer.py           # 自评与速览的模型调用（judge / summarize）
-│   │   └── ranker.py             # 重排后端：LLM / 博查语义排序
-│   ├── sources/                  # 数据源适配器（每个文件一个源）
+│   │   └── ranker.py             # 重排后端：LLM / 博查语义排序（并发安全）
+│   ├── sources/                  # 数据源适配器
 │   │   ├── base.py               # 公共工具：URL 归一化去重、域名、SourceError
 │   │   ├── searxng.py            # 网页·SearXNG（主路，节流 + 熔断 + 召回快照）
-│   │   ├── bocha.py              # 网页·博查（可选第二路）
+│   │   ├── bocha.py              # 网页·博查（可选第二路 + 语义重排）
+│   │   ├── providers.py          # 可插拔扩展搜索源（Tavily / 智谱 / 千帆 / Serper / Brave / GitHub）
+│   │   ├── reader.py             # 网页正文深读（三层降级 + SSRF 防护 + 注入隔离）
 │   │   ├── picture.py            # 图片·百度 + 360（公开 JSON 直连）
 │   │   ├── posts.py              # 站内文章（可选，走 ES REST）
 │   │   └── users.py              # 站内用户（可选，走 pymysql）
@@ -51,24 +56,14 @@ smart-search-agent/
 │   │   └── guard.py              # 不可信内容扫描（Prompt 注入）
 │   └── observability/            # 可观测性
 │       ├── trace.py              # span 级 Trace
-│       └── metrics.py            # p50 / p95 聚合指标 + run 归档
+│       └── metrics.py            # p50 / p95 + Token 成本聚合指标
+├── tests/                        # 单元测试（20 条覆盖核心管线、并发隔离、多源与 Tool Calling）
 ├── web/                          # 前端（Vue 3 CDN，零构建）
-│   ├── index.html
-│   ├── app.js
-│   └── style.css
-├── eval/                         # 评测
-│   ├── queries.jsonl             # 24 条检索评测集（域名级标注，strict / loose 双口径）
-│   ├── run_eval.py               # 三组配置对比，输出 Markdown + JSON 报告
-│   ├── e2e_set.jsonl             # 50 条端到端评测集
-│   ├── e2e_eval.py               # 要点覆盖 / 条级全中 / 越界率评测
-│   ├── recall/                   # 召回快照（record & replay，评测可复现）
-│   └── reports/                  # 历史评测报告（生成物）
+├── eval/                         # 离线检索与端到端评测 + record & replay 快照
 ├── searxng/                      # SearXNG 配置与补丁（docker 挂载）
-│   ├── settings.yml              # 开启 JSON API + 引擎取舍
-│   └── patches/sogou.py          # 修复上游 302 崩溃（volume 挂载覆盖）
 ├── docs/                         # 文档截图
-│   └── screenshot-home.png
-├── docker-compose.yml            # 仅用于拉起 SearXNG
+├── Dockerfile                    # 应用本体镜像
+├── docker-compose.yml            # 一键拉起 SearXNG + App
 ├── pyproject.toml                # 依赖与工程配置
 ├── .env.example                  # 环境变量样例
 └── README.md
@@ -97,8 +92,12 @@ smart-search-agent/
 | AI 重排与速览 | 逐条打 0~100 匹配分并给出推荐理由；速览强制携带可跳转的引用编号 |
 | 引用体检 | 在编号合法的基础上，进一步识别同源转载、声称官方但未引用官方来源、主体与域名错位 |
 | 不可信内容防护 | 第三方内容统一按不可信处理，注入特征命中后标记并在排序中降权 |
+| 可插拔多搜索源 | 除 SearXNG + 博查外，内置 Tavily / 智谱 / 千帆 / Serper / Brave / GitHub 六路适配器，填 Key 即启用 |
+| 网页正文深读 | 按需并发深读 Top-K 网页（L1 直连 + L2 Reader 兜底 + L3 摘要回退），内置 SSRF 与注入防护 |
+| 多轮会话与澄清 | LRU+TTL 会话记忆、追问指代消解、模糊意图自动反问澄清 |
+| 动态工具调用与 MCP | 原生 OpenAI Function Calling Agent（`/api/agent/run`）与标准 MCP Server（`app/mcp_server.py`） |
 | 图片独立通道 | 百度 / 360 双源直连公开 JSON，单独融合排序，不与网页混排 |
-| 可观测性 | SSE 事件流、span 级 Trace、p50 / p95 聚合指标 |
+| 可观测性与工程质量 | SSE 事件流、span 级 Trace、p50/p95 与请求级 Token 成本统计、429 弹性重试、20 条单元测试 |
 
 ### 1.3 效果概览
 
@@ -291,8 +290,11 @@ uv run uvicorn app.main:app --reload --port 8102
 | POST | `/api/plan` | 提示词优化 + 路由，返回可选方向 |
 | POST | `/api/search` | 一次完整检索，返回结果与步骤记录 |
 | POST | `/api/search/stream` | 同上，以 SSE 事件流返回 |
-| GET | `/api/trace/{run_id}` | 单次运行的 span 级耗时 |
-| GET | `/api/metrics` | 聚合指标（p50 / p95） |
+| POST | `/api/agent/run` | 原生 Function Calling 动态工具调用入口（自主选工具 / 澄清） |
+| GET | `/api/session/{session_id}` | 查看多轮会话历史与引用归档 |
+| DELETE | `/api/session/{session_id}` | 清空指定会话 |
+| GET | `/api/trace/{run_id}` | 单次运行的 span 级耗时与 Token 用量 |
+| GET | `/api/metrics` | 聚合指标（p50 / p95 / Token 消耗与估算成本） |
 | GET | `/api/health` | 依赖状态与功能开关 |
 
 ```bash
@@ -579,11 +581,18 @@ BOCHA_API_KEY=你的key
 
 ---
 
-## 10. 后续计划
+## 10. 单元测试与 MCP 启动
 
-- **向量重排**：以网页摘要 embedding 与余弦相似度补充 LLM 打分，降低单条 5 秒量级的延迟开销
-- **评测集扩充**：检索集从 24 条扩展至上百条，并接入人工抽检校准裁判
-- **更多检索源**：适配层已模块化，新增 `sources/` 文件即可接入 Serper / Tavily / Exa
-- **多轮追问**：输入过于模糊时返回澄清式选项，而非直接拆分关键词
-- **结果沉淀**：将选中的网页存入知识库，供后续问答引用
-- **正文抓取**：当前仅基于搜索摘要打分；抓取正文可提升打分准确率，需按不可信内容处理并注意反爬与版权
+```bash
+# 运行全部 20 条单元测试
+uv run python -m unittest discover -s tests -v
+
+# 启动标准 MCP Server（需先安装可选依赖 uv add mcp）
+uv run python -m app.mcp_server
+```
+
+## 11. 后续计划
+
+- **评测集扩充**：检索集从 24 条扩展至上百条，并引入异构模型交叉裁判与人工抽检
+- **本地知识库沉淀**：将多轮会话中确认的高价值网页沉淀为可持久化检索的私有知识库
+- **向量轻量重排**：探索本地小尺寸 Embedding 模型补充 LLM 打分，进一步压低重排成本

@@ -57,7 +57,11 @@ class RerankStage:
 
         if req.rerank and candidates:
             yield emit("step.started", {"step": "rerank", "count": len(candidates)})
-            candidates, rank_warning = await self.ranker.rank(req.query, req.intent, candidates)
+            candidates, rank_warning, backend, rerank_ms = await self.ranker.rank_with_meta(
+                req.query, req.intent, candidates
+            )
+            state.rerank_ms = rerank_ms
+            state.rerank_backend = backend
             if rank_warning:
                 state.warnings.append(rank_warning)
             # 来源等级与时效参与最终排序：官方来源加分、内容农场减分，
@@ -89,8 +93,8 @@ class RerankStage:
                 StepInfo(
                     name="rerank",
                     status="ok" if candidates and candidates[0].score else "degraded",
-                    detail=f"{candidate_count} 条候选 → 保留 {len(candidates)} 条（{self.ranker.last_backend}）",
-                    latency_ms=self.ranker.last_ms,
+                    detail=f"{candidate_count} 条候选 → 保留 {len(candidates)} 条（{backend}）",
+                    latency_ms=rerank_ms,
                 )
             )
             yield emit(
@@ -98,7 +102,7 @@ class RerankStage:
                 {
                     "step": "rerank",
                     "kept": len(candidates),
-                    "latency_ms": self.ranker.last_ms,
+                    "latency_ms": rerank_ms,
                 },
             )
         elif candidates:

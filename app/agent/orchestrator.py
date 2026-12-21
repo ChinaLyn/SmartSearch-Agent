@@ -15,6 +15,7 @@
 """
 
 import asyncio
+from collections import OrderedDict
 import time
 from typing import AsyncIterator, Dict, List, Optional, Tuple
 
@@ -22,7 +23,8 @@ import httpx
 
 from ..core.config import Settings
 from ..core.events import emit
-from ..core.llm import LlmClient, LlmError
+from ..core.llm import LlmClient, LlmError, track_usage
+from ..core.session import SessionStore
 from ..core.models import (
     PlanResponse,
     SearchRequest,
@@ -31,6 +33,7 @@ from ..core.models import (
 )
 from ..observability.metrics import MetricsStore
 from ..observability.trace import Trace
+from ..pipeline import authority
 from .optimizer import QueryOptimizer
 from .ranker import ResultRanker
 from .reviewer import Reviewer
@@ -49,32 +52,63 @@ class SearchOrchestrator:
         llm: LlmClient,
         client: httpx.AsyncClient,
         metrics: Optional[MetricsStore] = None,
+        sessions: Optional[SessionStore] = None,
     ):
         self.settings = settings
+        if settings.authority_domains_file:
+            authority.load_extra_domains(settings.authority_domains_file)
         self.client = client
         self.llm = llm
         self.optimizer = QueryOptimizer(llm)
         self.ranker = ResultRanker(llm, settings, client)
         self.reviewer = Reviewer(llm)
         self.metrics = metrics or MetricsStore(settings.trace_capacity)
-        self._cache: Dict[str, Tuple[float, SearchResponse]] = {}
+        self.sessions = sessions or SessionStore(
+            max_size=settings.session_max_size,
+            ttl=settings.session_ttl,
+            max_turns=settings.session_max_turns,
+        )
+        self._cache: OrderedDict[str, Tuple[float, SearchResponse]] = OrderedDict()
         # 各阶段只持有依赖，不存跨请求状态（中间状态都在每次运行新建的 SearchState 里）
         self.retriever = Retriever(settings, client)
         self.refiner = Refiner(settings, llm, self.reviewer)
         self.rerank_stage = RerankStage(settings, self.ranker)
-        self.summary_stage = SummaryStage(settings, self.reviewer)
+        self.summary_stage = SummaryStage(settings, self.reviewer, client)
 
     # ---------------- 第一步：提示词优化 + 路由 ----------------
-    async def plan(self, text: str, language: str = "zh") -> PlanResponse:
+    async def plan(self, text: str, language: str = "zh", session_id: str = "") -> PlanResponse:
         trace = Trace(text, label="plan")
-        with trace.span("optimize", kind="model") as span:
-            result = await self.optimizer.plan(text, language, self.settings.enabled_sources())
-            span.meta.update(
-                options=len(result.options),
-                degraded=result.degraded,
-                route=",".join(result.route),
-            )
-        self.metrics.record(trace.to_dict(), status="ok", results=len(result.options), candidates=0)
+        sess = self.sessions.get(session_id) if session_id else None
+        history = sess.history_text() if sess else ""
+        active_sid = sess.session_id if sess else session_id
+        with track_usage(
+            self.settings.llm_price_input_per_1m,
+            self.settings.llm_price_output_per_1m,
+        ) as usage:
+            with trace.span("optimize", kind="model") as span:
+                result = await self.optimizer.plan(
+                    text,
+                    language,
+                    self.settings.enabled_sources(),
+                    history=history,
+                    session_id=active_sid,
+                )
+                span.meta.update(
+                    options=len(result.options),
+                    degraded=result.degraded,
+                    route=",".join(result.route),
+                    need_clarification=result.need_clarification,
+                )
+        usage_dict = usage.to_dict()
+        result.usage = usage_dict
+        trace.attrs["usage"] = usage_dict
+        self.metrics.record(
+            trace.to_dict(),
+            status="ok",
+            results=len(result.options),
+            candidates=0,
+            usage=usage_dict,
+        )
         return result
 
     # ---------------- 第二步：检索 + 重排（一次性返回）----------------
@@ -93,32 +127,58 @@ class SearchOrchestrator:
     async def stream(self, req: SearchRequest) -> AsyncIterator[Dict]:
         trace = Trace(req.query, label="search")
         started = time.perf_counter()
-        try:
-            async for event in self._run(req, trace, started):
-                yield event
-        except (asyncio.CancelledError, GeneratorExit):
-            # 前端点了「停止」：真正取消下去，不再继续烧 token
-            trace.attrs["cancelled"] = True
-            self.metrics.record(trace.to_dict(), status="cancelled", results=0, candidates=0)
-            raise
-        except Exception as exc:  # noqa: BLE001 - 任何异常都要变成前端能看懂的事件
-            trace.attrs["error"] = str(exc)[:300]
-            self.metrics.record(trace.to_dict(), status="error", results=0, candidates=0)
-            yield emit(
-                "run.failed",
-                {"run_id": trace.run_id, "error": str(exc)[:300] or "未知错误"},
-            )
+        with track_usage(
+            self.settings.llm_price_input_per_1m,
+            self.settings.llm_price_output_per_1m,
+        ) as usage:
+            try:
+                async for event in self._run(req, trace, started, usage):
+                    yield event
+            except (asyncio.CancelledError, GeneratorExit):
+                # 前端点了「停止」：真正取消下去，不再继续烧 token
+                trace.attrs["cancelled"] = True
+                trace.attrs["usage"] = usage.to_dict()
+                self.metrics.record(
+                    trace.to_dict(), status="cancelled", results=0, candidates=0, usage=usage.to_dict()
+                )
+                raise
+            except Exception as exc:  # noqa: BLE001 - 任何异常都要变成前端能看懂的事件
+                trace.attrs["error"] = str(exc)[:300]
+                trace.attrs["usage"] = usage.to_dict()
+                self.metrics.record(
+                    trace.to_dict(), status="error", results=0, candidates=0, usage=usage.to_dict()
+                )
+                yield emit(
+                    "run.failed",
+                    {"run_id": trace.run_id, "error": str(exc)[:300] or "未知错误"},
+                )
 
     async def _run(
-        self, req: SearchRequest, trace: Trace, started: float
+        self, req: SearchRequest, trace: Trace, started: float, usage
     ) -> AsyncIterator[Dict]:
+        # 多轮会话：存在历史时先做追问指代消解，再进入检索主链路
+        effective_req = req
+        rewritten_query = ""
+        active_sid = (req.session_id or "").strip()
+        if active_sid:
+            sess = self.sessions.get_or_create(active_sid)
+            active_sid = sess.session_id
+            history = sess.history_text()
+            if history:
+                rewritten = await self.optimizer.rewrite_followup(req.query, history)
+                if rewritten and rewritten != req.query:
+                    rewritten_query = rewritten
+                    effective_req = req.model_copy(update={"query": rewritten})
+
         state = SearchState(
-            req=req,
-            queries=collect_queries(req),
+            req=effective_req,
+            queries=collect_queries(effective_req),
             deadline=started + self.settings.time_budget,
+            rewritten_query=rewritten_query,
+            session_id=active_sid,
         )
         cache_key = self._cache_key(
-            state.queries, req.sources, req.rerank, req.summarize
+            state.queries, effective_req.sources, effective_req.rerank, effective_req.summarize, effective_req.deep_read
         )
 
         yield emit(
@@ -202,6 +262,8 @@ class SearchOrchestrator:
         if state.verdict_reason and state.refined:
             state.warnings.append(f"已按缺口补检一轮（{state.verdict_reason}）")
 
+        usage_dict = usage.to_dict()
+        state.usage = usage_dict
         response = SearchResponse(
             query=req.query,
             results=state.results,
@@ -216,8 +278,25 @@ class SearchOrchestrator:
             refined=state.refined,
             run_id=trace.run_id,
             trace_url=f"/api/trace/{trace.run_id}",
+            session_id=state.session_id,
+            rewritten_query=state.rewritten_query,
+            deep_read_count=state.deep_read_count,
             steps=state.steps,
+            usage=usage_dict,
         )
+
+        if state.session_id:
+            self.sessions.append_turn(
+                session_id=state.session_id,
+                query=req.query,
+                rewritten_query=state.rewritten_query or req.query,
+                summary=state.summary,
+                sources=[
+                    {"title": r.title[:80], "url": r.url}
+                    for r in state.results[:8]
+                    if r.url
+                ],
+            )
 
         trace.attrs.update(
             {
@@ -227,6 +306,9 @@ class SearchOrchestrator:
                 "channels": len(state.channels),
                 "candidates": state.candidate_count,
                 "results": len(state.results),
+                "deep_read_count": state.deep_read_count,
+                "session_id": state.session_id,
+                "usage": usage_dict,
             }
         )
         retrieve_ms = sum(
@@ -240,16 +322,24 @@ class SearchOrchestrator:
             results=len(state.results),
             candidates=state.candidate_count,
             retrieve_ms=retrieve_ms,
-            rerank_ms=self.ranker.last_ms,
-            summary_ms=self.reviewer.summary_ms,
+            rerank_ms=state.rerank_ms,
+            summary_ms=state.summary_ms,
+            usage=usage_dict,
         )
         if req.use_cache:
             self._cache_put(cache_key, response)
         yield emit("run.completed", response.model_dump())
 
-    # ---------------- 缓存 ----------------
-    def _cache_key(self, queries: List[str], sources: List[str], rerank: bool, summarize: bool) -> str:
-        flags = f"{int(rerank)}{int(summarize)}"
+    # ---------------- 缓存（LRU + TTL）----------------
+    def _cache_key(
+        self,
+        queries: List[str],
+        sources: List[str],
+        rerank: bool,
+        summarize: bool,
+        deep_read: bool = False,
+    ) -> str:
+        flags = f"{int(rerank)}{int(summarize)}{int(deep_read)}"
         return "|".join(queries).lower() + "::" + ",".join(sorted(sources)) + "::" + flags
 
     def _cache_get(self, key: str) -> Optional[SearchResponse]:
@@ -260,10 +350,16 @@ class SearchOrchestrator:
         if expire_at < time.time():
             self._cache.pop(key, None)
             return None
+        self._cache.move_to_end(key)
         return value.model_copy(deep=True)
 
     def _cache_put(self, key: str, value: SearchResponse) -> None:
-        # 简单的容量保护，避免内存无限增长
-        if len(self._cache) > 200:
-            self._cache.clear()
-        self._cache[key] = (time.time() + self.settings.cache_ttl, value.model_copy(deep=True))
+        now = time.time()
+        expired = [k for k, (exp, _) in self._cache.items() if exp < now]
+        for k in expired:
+            self._cache.pop(k, None)
+        max_size = max(1, self.settings.cache_max_size)
+        self._cache[key] = (now + self.settings.cache_ttl, value.model_copy(deep=True))
+        self._cache.move_to_end(key)
+        while len(self._cache) > max_size:
+            self._cache.popitem(last=False)

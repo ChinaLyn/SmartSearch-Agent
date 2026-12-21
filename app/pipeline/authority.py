@@ -168,12 +168,35 @@ _DOMAINS: Dict[str, str] = {
     "51wendang.com": "farm",
     "taodocs.com": "farm",
     "360doc.com": "farm",
-    "cnki.com.cn": "farm",
-    # ---------- 国际组织 / 统计机构 ----------
+    # ---------- 通用权威：国际组织 / 百科 / 医学 / 学术文献 ----------
     "imf.org": "reference",
     "worldbank.org": "reference",
     "bis.org": "reference",
     "oecd.org": "reference",
+    "wikipedia.org": "reference",
+    "britannica.com": "reference",
+    "who.int": "reference",
+    "cdc.gov": "reference",
+    "nih.gov": "reference",
+    "mayoclinic.org": "reference",
+    "msdmanuals.cn": "reference",
+    "msdmanuals.com": "reference",
+    "nature.com": "reference",
+    "science.org": "reference",
+    "springer.com": "reference",
+    "sciencedirect.com": "reference",
+    "semanticscholar.org": "reference",
+    "cnki.com.cn": "reference",
+    "wanfangdata.com.cn": "reference",
+    # ---------- 通用官方：主流 AI / 云厂商 / 科技支持站 ----------
+    "openai.com": "official",
+    "anthropic.com": "official",
+    "pytorch.org": "official",
+    "tensorflow.org": "official",
+    "huggingface.co": "official",
+    "support.apple.com": "official",
+    "help.aliyun.com": "official",
+    "cloud.tencent.com": "official",
 }
 
 # 法定披露渠道：不是政府域名，但披露是法律义务，可信度接近官方。
@@ -221,11 +244,36 @@ _IR_PATH = re.compile(
 # 人工清单命中的理由：让用户看到「社区」时知道它为什么不算一手
 _LIST_REASON = {
     "official": "官方域名清单",
-    "reference": "规范/标准/学术机构",
+    "reference": "规范/标准/权威学术与百科",
     "repo": "代码仓库（原始出处）",
-    "community": "技术社区（二手总结）",
+    "community": "社区与经验分享（二手总结）",
     "farm": "内容农场/采集站",
 }
+
+
+def load_extra_domains(path: str) -> int:
+    """从外部 JSON 文件热加载/覆盖域名分级规则（格式：{"domain": "tier"}）。"""
+    import json
+    from pathlib import Path
+
+    if not path:
+        return 0
+    file_path = Path(path)
+    if not file_path.is_file():
+        return 0
+    try:
+        raw = json.loads(file_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0
+    mapping = raw.get("domains") if isinstance(raw, dict) and isinstance(raw.get("domains"), dict) else raw
+    if not isinstance(mapping, dict):
+        return 0
+    loaded = 0
+    for domain, tier in mapping.items():
+        if isinstance(domain, str) and tier in TIERS:
+            _DOMAINS[domain.strip().lower().lstrip(".")] = tier
+            loaded += 1
+    return loaded
 
 
 def domain_of(url: str) -> str:

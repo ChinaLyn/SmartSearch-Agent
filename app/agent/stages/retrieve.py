@@ -21,7 +21,7 @@ from ...observability.trace import Trace
 from ...pipeline import authority
 from ...pipeline.fusion import Channel
 from ...pipeline.guard import scan
-from ...sources import bocha, picture, posts, searxng, users
+from ...sources import bocha, picture, posts, providers, searxng, users
 from .state import SearchState
 
 SOURCE_LABELS = {
@@ -265,11 +265,21 @@ class Retriever:
                         ),
                     )
                 )
+            if "web" in req.sources:
+                for _key, ch_name, fn in providers.active_web_providers(self.settings):
+                    jobs.append(
+                        (
+                            "web",
+                            ch_name,
+                            head,
+                            fn(self.client, self.settings, head, None, req.time_range),
+                        )
+                    )
             if "picture" in req.sources and self.settings.picture_enabled:
-                # 两个图片引擎各算一条通道，同一张原图被两路都返回时会在 RRF 里合并且拿到更高分
+                # 多源图片通道（百度 + 360 + Wikimedia + 已配置的 Serper/Brave），按原图 URL 做 RRF 融合
                 size = self.settings.picture_count * 2
-                jobs.append(("picture", "图片·百度", head, picture.search_baidu(self.client, head, size)))
-                jobs.append(("picture", "图片·360", head, picture.search_360(self.client, head, size)))
+                for ch_name, pic_fn in picture.active_picture_providers(self.settings):
+                    jobs.append(("picture", ch_name, head, pic_fn(self.client, head, size)))
             if "post" in req.sources and self.settings.es_ready:
                 jobs.append(("post", "站内文章", head, posts.search(self.client, self.settings, head)))
             if "user" in req.sources and self.settings.mysql_ready:

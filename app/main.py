@@ -18,6 +18,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from .agent.orchestrator import SearchOrchestrator
+from .agent.tools import ToolAgent
 from .core.config import get_settings
 from .core.events import to_sse
 from .core.llm import LlmClient, LlmError
@@ -53,7 +54,9 @@ async def lifespan(app: FastAPI):
     app.state.client = client
     app.state.llm = llm
     app.state.metrics = metrics
-    app.state.orchestrator = SearchOrchestrator(settings, llm, client, metrics)
+    orchestrator = SearchOrchestrator(settings, llm, client, metrics)
+    app.state.orchestrator = orchestrator
+    app.state.tool_agent = ToolAgent(settings, llm, client, orchestrator)
     yield
     await client.aclose()
 
@@ -141,7 +144,9 @@ async def health(request: Request):
 @app.post("/api/plan", response_model=PlanResponse)
 async def plan(payload: PlanRequest, request: Request):
     try:
-        return await _orchestrator(request).plan(payload.text, payload.language)
+        return await _orchestrator(request).plan(
+            payload.text, payload.language, payload.session_id
+        )
     except LlmError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
@@ -191,3 +196,28 @@ async def get_trace(run_id: str, request: Request):
 async def get_metrics(request: Request):
     metrics: MetricsStore = request.app.state.metrics
     return metrics.snapshot()
+
+
+@app.get("/api/session/{session_id}")
+async def get_session(session_id: str, request: Request):
+    sess = _orchestrator(request).sessions.get(session_id)
+    if sess is None:
+        raise HTTPException(status_code=404, detail="未找到该会话（可能已过期或被清空）")
+    return sess.to_dict()
+
+
+@app.delete("/api/session/{session_id}")
+async def delete_session(session_id: str, request: Request):
+    deleted = _orchestrator(request).sessions.delete(session_id)
+    return {"session_id": session_id, "deleted": deleted}
+
+
+@app.post("/api/agent/run")
+async def run_tool_agent(payload: PlanRequest, request: Request):
+    """原生 Function Calling 动态工具调用入口。"""
+    try:
+        return await request.app.state.tool_agent.run(
+            payload.text, session_id=payload.session_id
+        )
+    except LlmError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc

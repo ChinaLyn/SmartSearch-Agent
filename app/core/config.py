@@ -18,6 +18,13 @@ class Settings(BaseSettings):
     llm_model: str = "deepseek-chat"
     llm_temperature: float = 0.2
     llm_timeout: float = 60.0
+    # 弹性重试与并发限流（针对 429 / 5xx / 网络抖动）
+    llm_max_retries: int = 2
+    llm_retry_base_delay: float = 0.8
+    llm_max_concurrency: int = 6
+    # Token 成本估算单价（每百万 token，默认按 DeepSeek 人民币口径，可按模型自行覆盖）
+    llm_price_input_per_1m: float = 2.0
+    llm_price_output_per_1m: float = 8.0
 
     # ---------- SearXNG ----------
     searxng_url: str = "http://127.0.0.1:8888"
@@ -35,10 +42,16 @@ class Settings(BaseSettings):
     rerank_candidates: int = 30
     result_top_n: int = 10
     cache_ttl: int = 600
-    # 图片搜索（百度 + 360 双源，直连公开 JSON 接口，不需要 key）
+    cache_max_size: int = 200
+    # 图片搜索（百度 + 360 + Wikimedia 公开源，以及已配置的 Serper / Brave 图片通道）
     picture_enabled: bool = True
+    picture_wikimedia_enabled: bool = True
     # 结果页最多展示几张图
     picture_count: int = 8
+    # 可选：外部权威度域名配置 JSON 路径，支持热覆盖内置域名表
+    authority_domains_file: str = ""
+    # 可选：对含数字/日期/官方声称的高风险引用句做轻量 LLM 语义忠实度核验（默认关闭防增延迟）
+    citation_verify_enabled: bool = False
 
     # ---------- 博查 Web Search（可选，填 key 即启用）----------
     # 境内可直连的正规搜索 API，作为 SearXNG 之外的第二路召回；
@@ -54,6 +67,40 @@ class Settings(BaseSettings):
     # 切 bocha 只为做对照实验：实测快 4.7 倍，但 Strict 从 25% 掉到 4.2%。
     rerank_backend: str = "llm"
     bocha_rerank_model: str = "gte-rerank"
+
+    # ---------- 扩展多搜索源（填 Key 即自动启用，留空自动跳过）----------
+    tavily_api_key: str = ""
+    tavily_base_url: str = ""
+    tavily_timeout: float = 15.0
+    zhipu_api_key: str = ""
+    zhipu_base_url: str = ""
+    zhipu_timeout: float = 15.0
+    qianfan_api_key: str = ""
+    qianfan_base_url: str = ""
+    qianfan_timeout: float = 15.0
+    serper_api_key: str = ""
+    serper_base_url: str = ""
+    serper_timeout: float = 15.0
+    brave_api_key: str = ""
+    brave_base_url: str = ""
+    brave_timeout: float = 15.0
+    github_enabled: bool = False
+    github_token: str = ""
+    github_base_url: str = ""
+    github_timeout: float = 12.0
+
+    # ---------- 网页正文深读（Deep Read）----------
+    reader_enabled: bool = True
+    reader_top_k: int = 2
+    reader_timeout: float = 4.0
+    reader_max_bytes: int = 1_048_576
+    reader_max_chars: int = 900
+    reader_fallback_base: str = ""
+
+    # ---------- 多轮会话（Session）----------
+    session_ttl: int = 1800
+    session_max_size: int = 200
+    session_max_turns: int = 6
 
     # ---------- Agent Loop ----------
     # RRF 融合的 k 值，越大则低名次权重越平
@@ -95,6 +142,30 @@ class Settings(BaseSettings):
     @property
     def bocha_ready(self) -> bool:
         return bool(self.bocha_api_key.strip())
+
+    @property
+    def tavily_ready(self) -> bool:
+        return bool(self.tavily_api_key.strip())
+
+    @property
+    def zhipu_ready(self) -> bool:
+        return bool(self.zhipu_api_key.strip())
+
+    @property
+    def qianfan_ready(self) -> bool:
+        return bool(self.qianfan_api_key.strip())
+
+    @property
+    def serper_ready(self) -> bool:
+        return bool(self.serper_api_key.strip())
+
+    @property
+    def brave_ready(self) -> bool:
+        return bool(self.brave_api_key.strip())
+
+    @property
+    def github_ready(self) -> bool:
+        return bool(self.github_enabled or self.github_token.strip())
 
     @property
     def es_ready(self) -> bool:
@@ -150,6 +221,14 @@ class Settings(BaseSettings):
             "bocha_all_queries": self.bocha_all_queries,
             "bocha_rerank": self.bocha_ready and self.rerank_backend in ("auto", "bocha"),
             "rerank_backend": self.rerank_backend,
+            "tavily": self.tavily_ready,
+            "zhipu": self.zhipu_ready,
+            "qianfan": self.qianfan_ready,
+            "serper": self.serper_ready,
+            "brave": self.brave_ready,
+            "github": self.github_ready,
+            "deep_read": self.reader_enabled,
+            "multi_turn": True,
         }
 
 

@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 class PlanRequest(BaseModel):
     text: str = Field(..., min_length=1, max_length=500, description="用户原话")
     language: str = "zh"
+    session_id: str = ""
 
 
 class SearchOption(BaseModel):
@@ -34,9 +35,13 @@ class PlanResponse(BaseModel):
     # 路由建议：这次该去哪些源找，以及为什么
     route: List[str] = Field(default_factory=list)
     route_reason: str = ""
+    need_clarification: bool = False
+    clarify_questions: List[str] = Field(default_factory=list)
+    session_id: str = ""
     degraded: bool = False
     warning: str = ""
     took_ms: int = 0
+    usage: Dict[str, Any] = Field(default_factory=dict)
 
 
 # ---------------- 检索 ----------------
@@ -52,6 +57,10 @@ class SearchRequest(BaseModel):
     summarize: bool = True
     # 是否允许「自评→补救检索」这一轮
     refine: bool = True
+    # 按需开启重排 Top-K 网页正文深读
+    deep_read: bool = False
+    # 多轮会话 ID（留空表示单轮无状态）
+    session_id: str = ""
     # 评测与调试时关掉缓存，否则拿到的延迟是假的
     use_cache: bool = True
 
@@ -100,7 +109,11 @@ class SearchResponse(BaseModel):
     refined: bool = False     # 是否触发了补救检索
     run_id: str = ""
     trace_url: str = ""
+    session_id: str = ""
+    rewritten_query: str = ""
+    deep_read_count: int = 0
     steps: List[StepInfo] = Field(default_factory=list)
+    usage: Dict[str, Any] = Field(default_factory=dict)
 
 
 # ---------------- 健康检查 ----------------

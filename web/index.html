@@ -270,7 +270,7 @@
         <div class="pics" v-if="pictures.length">
           <div class="pics-head">
             图片结果 <span>{{ pictures.length }}</span>
-            <em class="pics-sub">百度 + 360 双源，按融合分排序；点图看原图</em>
+            <em class="pics-sub">多源图片聚合，按融合分排序；点图看原图</em>
           </div>
           <div class="pic-grid">
             <a
@@ -287,6 +287,7 @@
                 :alt="pic.title"
                 loading="lazy"
                 referrerpolicy="no-referrer"
+                @error="$event.target.dataset.fb ? ($event.target.closest('.pic').style.display='none') : ($event.target.dataset.fb='1', $event.target.src=pic.extra.original || pic.url)"
               />
               <span class="pic-engine">{{ (pic.extra.engine || '').replace('图片', '').trim() }}</span>
               <span class="pic-foot">
